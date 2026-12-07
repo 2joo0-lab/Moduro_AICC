@@ -1,0 +1,35 @@
+from collections.abc import Callable
+
+from langchain_ollama import ChatOllama
+
+from app.core.settings import Settings, load_settings
+from app.db.connection import Database
+from app.db.repository import Repository
+from app.core.models import make_model
+from app.core.preflight import HealthStatus, preflight
+
+# FastAPI가 첫 요청에서 런타임을 생성하고 프로세스 안에서 재사용한다.
+class Runtime:
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        repo: Repository | None = None,
+        model_factory: Callable[[], ChatOllama] | None = None,
+    ) -> None:
+        self.settings = settings or load_settings()
+        self.db: Database | None = None
+        if repo is None:
+            self.db = Database(self.settings)
+            repo = Repository(self.db)
+        self.repo = repo
+        self.model_factory: Callable[[], ChatOllama] = model_factory or (
+            lambda: make_model(self.settings)
+        )
+
+    def health(self) -> HealthStatus:
+        # Health Check는 실제 모델 로드나 유료 API 호출이 아니다.
+        return preflight(self.settings, self.repo)
+
+    def close(self) -> None:
+        if self.db:
+            self.db.close()
