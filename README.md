@@ -1,0 +1,113 @@
+# Chatbot
+
+FastAPI 서버가 PostgreSQL에 연결하고, Ollama를 통해 로컬 채팅 모델을 사용합니다. 아래 명령은 모두 `pyproject.toml`이 있는 프로젝트 루트에서 실행합니다.
+
+## 1. 실행 환경 준비
+
+[uv](https://docs.astral.sh/uv/getting-started/installation/), PostgreSQL, Ollama가 필요합니다. 프로젝트의 Python 버전은 `.python-version`에 기록되어 있습니다.
+
+```bash
+uv sync --locked
+```
+
+이 명령은 `uv.lock`에 고정된 의존성을 프로젝트의 `.venv`에 설치합니다. 가상환경을 직접 활성화하지 않아도 `uv run`이 이 환경을 사용합니다.
+
+## 2. 환경 변수 설정
+
+프로젝트 루트에 `.env`가 없다면 예시 파일을 복사합니다. 이미 `.env`가 있다면 기존 파일을 편집합니다.
+
+```bash
+cp -n .env.example .env
+```
+
+아래 형식으로 실제 PostgreSQL 접속 정보와 Ollama 모델을 설정합니다. `DB_USER`와 `DB_PASSWORD`는 예시 자리표시자입니다.
+
+```dotenv
+DATABASE_URL=postgresql+psycopg://DB_USER:DB_PASSWORD@127.0.0.1:5432/welfare_chatbot
+LLM_MODEL=qwen3.5:9b-q4_K_M
+OLLAMA_BASE_URL=http://127.0.0.1:11434
+```
+
+| 변수 | 기본값 | 설정 방법 |
+| --- | --- | --- |
+| `DATABASE_URL` | 필수 | `postgresql+psycopg://` 형식으로 사용자, 비밀번호, 호스트, 포트, DB 이름을 지정합니다. DB 이름은 `welfare_chatbot`이어야 합니다. 비밀번호의 `@`, `#` 같은 URL 예약 문자는 퍼센트 인코딩합니다. |
+| `LLM_MODEL` | 필수 | Ollama에 설치된 모델 이름을 태그까지 지정합니다. 예를 들어 `qwen3.5:9b-q4_K_M`을 사용합니다. |
+| `OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Ollama 서버의 기본 주소입니다. 다른 호스트나 포트를 사용하면 서버 주소로 바꿉니다. |
+| `LLM_TIMEOUT_SECONDS` | `30` | Ollama 클라이언트의 요청 시간 제한입니다. 단위는 초이며 1~120 범위를 허용합니다. |
+| `DB_TIMEOUT_MS` | `10000` | PostgreSQL의 SQL 문 실행 시간 제한입니다. 단위는 밀리초이며 1000~60000 범위를 허용합니다. |
+| `MAX_TOOL_CALLS` | `4` | 요청당 도구 호출 한도 설정입니다. 1~12 사이의 정수를 사용합니다. |
+| `MAX_MODEL_CALLS` | `14` | 요청당 모델 호출 한도 설정입니다. 2~40 사이의 정수를 사용합니다. |
+
+이미 셸이나 실행 환경에 설정된 변수는 `.env`보다 우선합니다. 빈 값으로 내보낸 변수에도 같은 우선순위가 적용됩니다. 환경 변수를 바꾼 뒤에는 실행 중인 서버를 재시작합니다. DB 비밀번호는 로컬 `.env`에만 저장합니다.
+
+## 3. PostgreSQL과 Ollama 준비
+
+PostgreSQL을 시작하고 `DATABASE_URL`에 적은 계정으로 `welfare_chatbot` DB에 접속할 수 있는지 확인합니다. 로컬에서 DB가 아직 없다면, DB 생성 권한이 있는 계정으로 `CREATE DATABASE welfare_chatbot;`을 실행합니다.
+
+Ollama 앱을 실행하거나, 서버가 꺼져 있다면 별도 터미널에서 다음 명령을 실행합니다.
+
+```bash
+ollama serve
+```
+
+다른 터미널에서 설치된 모델을 확인합니다. 아래 모델이 목록에 없고 이 모델을 사용하려는 경우에만 다운로드합니다.
+
+```bash
+ollama list
+ollama pull qwen3.5:9b-q4_K_M
+```
+
+## 4. FastAPI 서버 실행
+
+```bash
+uv run chatbot
+```
+
+서버는 `http://127.0.0.1:8000`에서 실행됩니다. [Swagger UI](http://127.0.0.1:8000/docs)에서 API 명세를 열 수 있습니다. 종료하려면 실행 중인 터미널에서 `Ctrl+C`를 누릅니다.
+
+코드가 바뀔 때 서버를 자동으로 재시작하려면, 위 명령 대신 아래 개발용 명령을 실행합니다.
+
+```bash
+uv run uvicorn app.main:app --reload
+```
+
+## 5. DB와 모델 응답 확인
+
+서버를 실행한 상태에서 다른 터미널에서 헬스 체크를 호출합니다.
+
+```bash
+curl -i http://127.0.0.1:8000/health
+```
+
+DB 연결과 LLM 설정이 정상이라면 HTTP 200과 다음 응답을 받습니다.
+
+```json
+{
+  "db": "ready",
+  "database": "welfare_chatbot",
+  "llm": "configured",
+  "llm_live_verified": false
+}
+```
+
+`/health`는 DB에 연결해 현재 DB 이름을 확인하고, LLM 모델 이름과 서버 주소가 설정되어 있는지 확인합니다. Ollama에 실제 요청을 보내지 않으므로 `llm_live_verified`는 항상 `false`입니다.
+
+Ollama 모델의 실제 응답은 프로젝트에서 사용하는 팩토리를 호출해 별도로 확인합니다.
+
+```bash
+uv run python - <<'PY'
+from app.core.models import make_model
+from app.core.settings import load_settings
+
+model = make_model(load_settings())
+print(model.invoke("OK라고만 답해줘.", think=False).content)
+PY
+```
+
+| 증상 | 확인할 항목 |
+| --- | --- |
+| `DB_UNAVAILABLE` | PostgreSQL 실행 여부, `DATABASE_URL`의 드라이버·접속 정보, `welfare_chatbot` DB 이름을 확인합니다. |
+| `LLM_UNAVAILABLE` 및 `not_configured` | `LLM_MODEL`과 `OLLAMA_BASE_URL`이 비어 있는지, 셸에서 빈 값으로 설정했는지 확인합니다. |
+| `CONFIG_INVALID` | 선택 변수의 숫자 형식과 허용 범위를 확인합니다. |
+| 모델 호출 시 연결 오류 | Ollama가 실행 중인지, `OLLAMA_BASE_URL`의 호스트와 포트가 올바른지 확인합니다. |
+| 모델을 찾을 수 없다는 오류 | `LLM_MODEL`이 `ollama list`에 표시되는 모델 이름과 태그에 정확히 일치하는지 확인합니다. |
