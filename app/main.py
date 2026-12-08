@@ -11,6 +11,7 @@ from fastapi.exceptions import RequestValidationError, ResponseValidationError
 from fastapi.responses import JSONResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from app.api.chat import router as chat_router
+from app.api.sessions import router as session_router
 from app.core.preflight import HealthStatus
 from app.services.errors import ServiceError, log_request_error
 
@@ -51,6 +52,7 @@ def create_app(runtime_factory: Callable[[], Runtime] | None = None) -> ChatbotA
     app.get_runtime = get_runtime
     app.state.get_runtime = get_runtime
     app.include_router(chat_router)
+    app.include_router(session_router)
 
     @app.exception_handler(ServiceError)
     async def known(request,exc):
