@@ -1,0 +1,89 @@
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from threading import Lock
+from typing import TYPE_CHECKING
+from uuid import uuid4
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from secrets import token_urlsafe
+
+from app.services.errors import ServiceError
+
+if TYPE_CHECKING:
+    from fastapi.responses import Response
+
+    from app.core.settings import Settings
+    from app.repositories.sessions import SessionRepository
+
+
+SESSION_COOKIE = 'chat_session_id'
+
+
+class WriteScope:
+    def __init__(self, prefix):
+        if not re.fullmatch(r'\[WFCB-[0-9a-f]{12}\] ', prefix):
+            raise ValueError('invalid write scope')
+        self.prefix=prefix
+
+    @classmethod
+    def load(cls, path):
+        path=Path(path)
+        path.parent.mkdir(parents=True,exist_ok=True)
+        try:
+            with path.open('x',encoding='utf-8') as f:
+                f.write(uuid4().hex[:12])
+        except FileExistsError:
+            pass
+        token=path.read_text(encoding='utf-8').strip()
+        if not re.fullmatch(r'[0-9a-f]{12}',token):
+            raise ServiceError('CONFIG_INVALID','write_scope_file')
+        return cls(f'[WFCB-{token}] ')
+
+
+class SessionService:
+    def __init__(self, repo: SessionRepository, settings: Settings) -> None:
+        self.repo = repo
+        self.settings = settings
+        self.lock = Lock()
+        self.schema_verified = False
+
+    def check_schema(self):
+        with self.lock:
+            result = self.repo.check_schema()
+            self.schema_verified = True
+
+            return {
+                **result, 
+                'write_scope': self.repo.scope.prefix
+            }
+
+    def ensure_schema(self):
+        with self.lock:
+            if not self.schema_verified:
+                self.repo.check_schema()
+                self.schema_verified = True
+
+    def create(self, response: Response, *, secure: bool = False) -> None:
+        self.ensure_schema()
+
+        token = token_urlsafe(32)
+        ttl = timedelta(hours=24)  # 실제 세션 정책에 맞게 설정
+        expires_at = datetime.now(UTC) + ttl
+
+        self.repo.create(
+            token_hash=sha256(token.encode("ascii")).hexdigest(),
+            expires_at=expires_at,
+        )
+
+        response.set_cookie(
+            SESSION_COOKIE,
+            token,
+            max_age=int(ttl.total_seconds()),
+            httponly=True,
+            secure=secure,
+            samesite='lax',
+        )
+
+        response.headers['Cache-Control'] = 'no-store'
