@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import inspect
+from sqlalchemy import delete, func, inspect, select
 from sqlalchemy.orm import Session
 
 from app.models.session import ClientSession
@@ -62,3 +62,20 @@ class SessionRepository:
                 session.add(row)
                 session.flush()
         return row
+
+    def is_active(self, token_hash: str) -> bool:
+        query = select(ClientSession.token_hash).where(
+            ClientSession.token_hash == token_hash,
+            ClientSession.expires_at > func.now()
+        )
+
+        with self.db.read() as conn:
+            with Session(bind=conn) as session:
+                return session.scalar(query) is not None
+
+    def revoke(self, token_hash: str) -> None:
+        query = delete(ClientSession).where(ClientSession.token_hash == token_hash)
+
+        with self.db.write() as conn:
+            with Session(bind=conn) as session:
+                session.execute(query)
