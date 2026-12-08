@@ -12,14 +12,13 @@ from langchain.agents import create_agent
 from langchain.messages import AIMessageChunk
 
 from app.core.models import make_model
-from app.schemas.chat import ChatResponse, Validation
+from app.schemas.agent import AskResponse, Validation
 from app.services.chat import sse_event
 from app.services.errors import llm_error, safe_diagnostic
 from app.services.metrics import Meter
 
 if TYPE_CHECKING:
     from langchain_ollama import ChatOllama
-
     from app.core.settings import Settings
 
 
@@ -73,7 +72,7 @@ class AgentService:
             return
 
         answer = ''.join(parts)
-        response = ChatResponse(
+        response = AskResponse(
             request_id=request_id,
             status='completed' if answer.strip() else 'incomplete',
             answer=answer,
