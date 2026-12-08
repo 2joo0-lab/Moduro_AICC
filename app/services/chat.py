@@ -1,24 +1,6 @@
-"""Ollama의 채팅 응답에서 텍스트를 스트리밍한다."""
-
-from __future__ import annotations
-
-from collections.abc import AsyncGenerator
-from contextlib import aclosing
-from typing import TYPE_CHECKING
-
-from app.services.errors import ServiceError, llm_error
-
-if TYPE_CHECKING:
-    from langchain_ollama import ChatOllama
+"""채팅 이벤트를 SSE 형식으로 직렬화한다."""
+import json
 
 
-async def stream_chat(model: ChatOllama, message: str) -> AsyncGenerator[str, None]:
-    try:
-        async with aclosing(model.astream(message, reasoning=False)) as chunks:
-            async for chunk in chunks:
-                if text := chunk.text:
-                    yield text
-    except ServiceError:
-        raise
-    except Exception as exc:
-        raise llm_error(exc) from None
+def sse_event(event: str, data: dict[str, object]) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
