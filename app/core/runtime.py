@@ -2,6 +2,7 @@ from collections.abc import Callable
 
 from langchain_ollama import ChatOllama
 
+from app.agent import AgentService
 from app.core.settings import Settings, load_settings
 from app.db.connection import Database
 from app.db.repository import Repository
@@ -15,6 +16,8 @@ class Runtime:
         settings: Settings | None = None,
         repo: Repository | None = None,
         model_factory: Callable[[], ChatOllama] | None = None,
+        *,
+        rag_service: object | None = None,
     ) -> None:
         self.settings = settings or load_settings()
         self.db: Database | None = None
@@ -24,6 +27,10 @@ class Runtime:
         self.repo = repo
         self.model_factory: Callable[[], ChatOllama] = model_factory or (
             lambda: make_model(self.settings)
+        )
+
+        self.agent = AgentService(
+            self.settings, self.repo, rag_service, self.model_factory
         )
 
     def health(self) -> HealthStatus:
