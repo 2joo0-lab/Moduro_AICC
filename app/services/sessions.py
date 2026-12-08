@@ -21,6 +21,10 @@ if TYPE_CHECKING:
 SESSION_COOKIE = 'chat_session_id'
 
 
+def _hash_token(token: str) -> str:
+    return sha256(token.encode('ascii')).hexdigest()
+
+
 class WriteScope:
     def __init__(self, prefix):
         if not re.fullmatch(r'\[WFCB-[0-9a-f]{12}\] ', prefix):
@@ -73,7 +77,7 @@ class SessionService:
         expires_at = datetime.now(UTC) + ttl
 
         self.repo.create(
-            token_hash=sha256(token.encode("ascii")).hexdigest(),
+            token_hash=_hash_token(token),
             expires_at=expires_at,
         )
 
@@ -87,3 +91,15 @@ class SessionService:
         )
 
         response.headers['Cache-Control'] = 'no-store'
+
+    def is_active(self, token: str | None) -> bool:
+        if token is None or re.fullmatch(r'[A-Za-z0-9_-]{43}', token) is None:
+            return False
+        self.ensure_schema()
+        return self.repo.is_active(_hash_token(token))
+
+    def revoke(self, token: str | None) -> None:
+        if token is None or re.fullmatch(r'[A-Za-z0-9_-]{43}', token) is None:
+            return
+        self.ensure_schema()
+        self.repo.revoke(_hash_token(token))
