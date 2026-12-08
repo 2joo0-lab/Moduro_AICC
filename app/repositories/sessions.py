@@ -1,0 +1,64 @@
+from datetime import datetime
+
+from sqlalchemy import inspect
+from sqlalchemy.orm import Session
+
+from app.models.session import ClientSession
+
+
+def schema_check(db):
+    with db.engine.connect() as connection:
+        expected = ClientSession.__table__
+        inspector = inspect(connection)
+
+        if not inspector.has_table(expected.name, schema=expected.schema):
+            raise RuntimeError(f"세션 테이블이 없습니다. {expected.fullname}")
+
+        actual_columns = {
+            column["name"]: column
+            for column in inspector.get_columns(
+                expected.name,
+                schema=expected.schema,
+            )
+        }
+
+        errors = []
+
+        for column in expected.columns:
+            actual = actual_columns.get(column.name)
+            if actual is None:
+                errors.append(f"{column.name} 컬럼 누락")
+                continue
+
+            if actual["nullable"] != column.nullable:
+                errors.append(f"{column.name} NULL 허용 여부 불일치")
+
+        actual_pk = inspector.get_pk_constraint(
+            expected.name,
+            schema=expected.schema,
+        ).get("constrained_columns") or []
+
+        if list(expected.primary_key.columns.keys()) != [
+            expected.columns[name].key for name in actual_pk if name in expected.columns
+        ] or len(actual_pk) != len(expected.primary_key.columns):
+            errors.append("기본 키 컬럼 또는 순서 불일치")
+
+        if errors:
+            raise RuntimeError(", ".join(errors))
+
+
+class SessionRepository:
+    def __init__(self, db, scope):
+        self.db = db
+        self.scope = scope
+
+    def check_schema(self):
+        return schema_check(self.db)
+
+    def create(self, token_hash: str, expires_at: datetime) -> ClientSession:
+        row = ClientSession(token_hash=token_hash, expires_at=expires_at)
+        with self.db.write() as conn:
+            with Session(bind=conn) as session:
+                session.add(row)
+                session.flush()
+        return row
