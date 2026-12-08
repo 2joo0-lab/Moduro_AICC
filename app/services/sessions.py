@@ -27,7 +27,7 @@ def _hash_token(token: str) -> str:
 
 class WriteScope:
     def __init__(self, prefix):
-        if not re.fullmatch(r'\[WFCB-[0-9a-f]{12}\] ', prefix):
+        if not re.fullmatch(r'\[WRITE-SESSION-[0-9a-f]{12}\] ', prefix):
             raise ValueError('invalid write scope')
         self.prefix=prefix
 
@@ -43,7 +43,7 @@ class WriteScope:
         token=path.read_text(encoding='utf-8').strip()
         if not re.fullmatch(r'[0-9a-f]{12}',token):
             raise ServiceError('CONFIG_INVALID','write_scope_file')
-        return cls(f'[WFCB-{token}] ')
+        return cls(f'[WRITE-SESSION-{token}] ')
 
 
 class SessionService:
