@@ -3,11 +3,13 @@ from collections.abc import Callable
 from langchain_ollama import ChatOllama
 
 from app.agent import AgentService
-from app.core.settings import Settings, load_settings
+from app.core.settings import Settings, load_settings, ROOT
 from app.db.connection import Database
 from app.db.repository import Repository
 from app.core.models import make_model
 from app.core.preflight import HealthStatus, preflight
+from app.services.sessions import SessionService, WriteScope as SessionWriteScope
+from app.repositories.sessions import SessionRepository
 
 # FastAPI가 첫 요청에서 런타임을 생성하고 프로세스 안에서 재사용한다.
 class Runtime:
@@ -28,9 +30,12 @@ class Runtime:
         self.model_factory: Callable[[], ChatOllama] = model_factory or (
             lambda: make_model(self.settings)
         )
-
         self.agent = AgentService(
             self.settings, self.repo, rag_service, self.model_factory
+        )
+        self.sessions = None if self.db is None else SessionService(
+            SessionRepository(self.db, SessionWriteScope.load(ROOT / 'outputs' / 'write_scope.txt')),
+            self.settings,
         )
 
     def health(self) -> HealthStatus:
