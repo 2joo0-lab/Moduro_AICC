@@ -1,11 +1,12 @@
 from typing import TYPE_CHECKING, Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import Response
 
 from app.schemas.conversations import (
     ConversationListResponse,
     ConversationListItem,
+    ConversationPagination,
     ConversationTitleUpdate,
     ConversationDetailItem
 )
@@ -64,8 +65,12 @@ def create_conversation(token: CurrentToken, conversations: Conversations) -> Co
 
 
 @router.get('')
-def list_conversations(token: CurrentToken, conversations: Conversations) -> ConversationListResponse:
-    return conversations.list(token)
+def list_conversations(
+    token: CurrentToken,
+    conversations: Conversations,
+    pagination: Annotated[ConversationPagination, Query()],
+) -> ConversationListResponse:
+    return conversations.list(token, limit=pagination.limit, offset=pagination.offset)
 
 
 @router.get('/{id}')
