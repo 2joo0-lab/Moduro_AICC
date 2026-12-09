@@ -12,7 +12,7 @@ from app.services.sessions import _hash_token
 if TYPE_CHECKING:
     from app.core.settings import Settings
     from app.repositories.conversations import ConversationRepository
-    from app.schemas.conversations import ConversationListResponse, ConversationResponse
+    from app.schemas.conversations import ConversationListResponse, ConversationListItem
 
 
 class WriteScope:
@@ -60,7 +60,7 @@ class ConversationService:
                 self.repo.check_schema()
                 self.schema_verified = True
 
-    def create(self, token: str) -> ConversationResponse | None:
+    def create(self, token: str) -> ConversationListItem | None:
         self.ensure_schema()
         return self.repo.create(_hash_token(token))
 
@@ -68,13 +68,13 @@ class ConversationService:
         self.ensure_schema()
         return self.repo.list_conversations(token_hash=_hash_token(token))
 
-    def get(self, token: str, conversation_id: str) -> ConversationResponse | None:
+    def get(self, token: str, conversation_id: str) -> ConversationListItem | None:
         self.ensure_schema()
         return self.repo.get(token_hash=_hash_token(token), conversation_id=conversation_id)
 
     def update_title(
         self, token: str, conversation_id: str, title: str
-    ) -> ConversationResponse | None:
+    ) -> ConversationListItem | None:
         self.ensure_schema()
         return self.repo.update_title(
             token_hash=_hash_token(token), conversation_id=conversation_id, title=title,
