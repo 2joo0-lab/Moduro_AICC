@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 from app.models.session import ClientSession
 
 
-def schema_check(db):
+def schema_check(db) -> None:
     with db.engine.connect() as connection:
         expected = ClientSession.__table__
         inspector = inspect(connection)
@@ -52,8 +52,8 @@ class SessionRepository:
         self.db = db
         self.scope = scope
 
-    def check_schema(self):
-        return schema_check(self.db)
+    def check_schema(self) -> None:
+        schema_check(self.db)
 
     def create(self, token_hash: str, expires_at: datetime) -> ClientSession:
         row = ClientSession(token_hash=token_hash, expires_at=expires_at)
