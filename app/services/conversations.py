@@ -64,9 +64,9 @@ class ConversationService:
         self.ensure_schema()
         return self.repo.create(_hash_token(token))
 
-    def list(self, token: str) -> ConversationListResponse:
+    def list(self, token: str, *, limit: int, offset: int) -> ConversationListResponse:
         self.ensure_schema()
-        return self.repo.list_conversations(token_hash=_hash_token(token))
+        return self.repo.list_conversations(token_hash=_hash_token(token), limit=limit, offset=offset)
 
     def get(self, token: str, conversation_id: str) -> ConversationListItem | None:
         self.ensure_schema()
