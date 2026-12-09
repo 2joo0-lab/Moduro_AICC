@@ -7,6 +7,7 @@ from app.schemas.conversations import (
     ConversationListResponse,
     ConversationListItem,
     ConversationTitleUpdate,
+    ConversationDetailItem
 )
 from app.services.conversations import ConversationService
 
@@ -68,7 +69,7 @@ def list_conversations(token: CurrentToken, conversations: Conversations) -> Con
 
 
 @router.get('/{id}')
-def get_conversation(id: str, token: CurrentToken, conversations: Conversations) -> ConversationListItem:
+def get_conversation(id: str, token: CurrentToken, conversations: Conversations) -> ConversationDetailItem:
     conversation = conversations.get(token, id)
     if conversation is None:
         raise _not_found()
