@@ -84,3 +84,7 @@ class ConversationService:
         self.ensure_schema()
         return self.repo.soft_delete(token_hash=_hash_token(token), conversation_id=conversation_id)
 
+
+    def close(self, token: str, conversation_id: str) -> bool:
+        self.ensure_schema()
+        return self.repo.close(token_hash=_hash_token(token), conversation_id=conversation_id)
