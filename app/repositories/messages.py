@@ -1,0 +1,186 @@
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+from uuid import UUID
+
+from sqlalchemy import Connection, func, insert, select, update
+
+from app.models.conversation import Conversation
+from app.models.message import Message
+from app.models.session import ClientSession
+from app.schemas.conversations import ConversationStatus
+from app.schemas.messages import MessageResponse, MessageRole, MessageStatus
+from app.services.errors import ServiceError
+
+if TYPE_CHECKING:
+    from app.db.connection import Database
+
+
+_MESSAGE_FIELDS = (Message.id, Message.role, Message.content, Message.sequence_no, Message.status)
+_IN_PROGRESS = (MessageStatus.PENDING, MessageStatus.PROCESSING)
+
+
+class MessageRepository:
+    def __init__(self, db: Database) -> None:
+        self.db = db
+
+    def list(self, conversation_id: UUID) -> list[MessageResponse]:
+        query = (
+            select(*_MESSAGE_FIELDS)
+            .where(Message.conversation_id == conversation_id, Message.deleted_at.is_(None))
+            .order_by(Message.sequence_no)
+        )
+        with self.db.read() as conn:
+            return [MessageResponse.model_validate(row) for row in conn.execute(query).mappings()]
+
+    def get(self, conversation_id: UUID, message_id: UUID) -> MessageResponse | None:
+        query = select(*_MESSAGE_FIELDS).where(
+            Message.conversation_id == conversation_id, Message.id == message_id,
+            Message.deleted_at.is_(None),
+        )
+        with self.db.read() as conn:
+            row = conn.execute(query).mappings().one_or_none()
+            return MessageResponse.model_validate(row) if row is not None else None
+
+    def start(
+        self, conversation_id: UUID, token_hash: str, content: str | None,
+        regenerate_id: UUID | None,
+    ) -> tuple[MessageResponse, MessageResponse]:
+        conversation_query = (
+            select(Conversation.status, Conversation.ended_at)
+            .join(ClientSession, ClientSession.id == Conversation.client_session_id)
+            .where(
+                Conversation.id == conversation_id, Conversation.deleted_at.is_(None),
+                ClientSession.token_hash == token_hash, ClientSession.expires_at > func.now(),
+                ClientSession.revoked_at.is_(None),
+            )
+            .with_for_update(of=Conversation)
+        )
+        pending = select(Message.id).where(
+            Message.conversation_id == conversation_id, Message.status.in_(_IN_PROGRESS),
+            Message.deleted_at.is_(None),
+        ).exists()
+        sequence_query = select(func.coalesce(func.max(Message.sequence_no), 0)).where(
+            Message.conversation_id == conversation_id,
+        )
+
+        with self.db.write() as conn:
+            conversation = conn.execute(conversation_query).one_or_none()
+            if conversation is None:
+                raise ServiceError('CONVERSATION_NOT_FOUND')
+            if conversation.status != ConversationStatus.ACTIVE or conversation.ended_at is not None:
+                raise ServiceError('MESSAGE_CONFLICT', 'conversation_inactive')
+            if conn.execute(select(pending)).scalar_one():
+                raise ServiceError('MESSAGE_CONFLICT', 'generation_in_progress')
+
+            sequence = conn.execute(sequence_query).scalar_one()
+            if regenerate_id is None:
+                sequence += 1
+                user = self._insert(
+                    conn, conversation_id, None, MessageRole.USER, content,
+                    sequence, MessageStatus.COMPLETED,
+                )
+            else:
+                user = self._get_prompt(conn, conversation_id, regenerate_id)
+
+            assistant = self._insert(
+                conn, conversation_id, user.id, MessageRole.ASSISTANT, None,
+                sequence + 1, MessageStatus.PENDING,
+            )
+            self._touch_conversation(conn, conversation_id)
+            return user, assistant
+
+    @staticmethod
+    def _get_prompt(conn: Connection, conversation_id: UUID, message_id: UUID) -> MessageResponse:
+        assistant = Message.__table__.alias('assistant')
+        query = (
+            select(*_MESSAGE_FIELDS)
+            .join(assistant, assistant.c.parent_message_id == Message.id)
+            .where(
+                assistant.c.id == message_id, assistant.c.conversation_id == conversation_id,
+                assistant.c.role == MessageRole.ASSISTANT, assistant.c.deleted_at.is_(None),
+                Message.conversation_id == conversation_id, Message.role == MessageRole.USER,
+                Message.deleted_at.is_(None),
+            )
+        )
+        row = conn.execute(query).mappings().one_or_none()
+        if row is None:
+            raise ServiceError('MESSAGE_NOT_FOUND')
+        return MessageResponse.model_validate(row)
+
+    @staticmethod
+    def _insert(
+        conn: Connection, conversation_id: UUID, parent_id: UUID | None, role: MessageRole,
+        content: str | None, sequence_no: int, status: MessageStatus,
+    ) -> MessageResponse:
+        query = (
+            insert(Message)
+            .values(
+                conversation_id=conversation_id, parent_message_id=parent_id, role=role,
+                content=content, sequence_no=sequence_no, status=status,
+            )
+            .returning(*_MESSAGE_FIELDS)
+        )
+        return MessageResponse.model_validate(conn.execute(query).mappings().one())
+
+    @staticmethod
+    def _touch_conversation(conn: Connection, conversation_id: UUID) -> None:
+        conn.execute(
+            update(Conversation).where(Conversation.id == conversation_id).values(updated_at=func.now())
+        )
+
+    def history(self, conversation_id: UUID, before: int) -> list[tuple[str, str]]:
+        assistant = Message.__table__.alias('assistant')
+        latest_answer = (
+            select(assistant.c.content)
+            .where(
+                assistant.c.conversation_id == Message.conversation_id,
+                assistant.c.parent_message_id == Message.id,
+                assistant.c.role == MessageRole.ASSISTANT,
+                assistant.c.status == MessageStatus.COMPLETED, assistant.c.deleted_at.is_(None),
+            )
+            .order_by(assistant.c.sequence_no.desc())
+            .limit(1)
+            .scalar_subquery()
+        )
+        query = (
+            select(Message.content, latest_answer)
+            .where(
+                Message.conversation_id == conversation_id, Message.sequence_no < before,
+                Message.role == MessageRole.USER, Message.status == MessageStatus.COMPLETED,
+                Message.deleted_at.is_(None),
+            )
+            .order_by(Message.sequence_no)
+        )
+        with self.db.read() as conn:
+            return [
+                turn for user, answer in conn.execute(query) if user and answer
+                for turn in (('user', user), ('assistant', answer))
+            ]
+
+    def transition(
+        self, conversation_id: UUID, message_id: UUID, status: MessageStatus, content: str | None = None,
+    ) -> MessageResponse | None:
+        allowed = {
+            MessageStatus.PROCESSING: (MessageStatus.PENDING,),
+            MessageStatus.COMPLETED: (MessageStatus.PROCESSING,),
+            MessageStatus.FAILED: (MessageStatus.PROCESSING,),
+            MessageStatus.CANCELLED: _IN_PROGRESS,
+        }[status]
+        query = (
+            update(Message)
+            .where(
+                Message.conversation_id == conversation_id, Message.id == message_id,
+                Message.role == MessageRole.ASSISTANT, Message.deleted_at.is_(None),
+                Message.status.in_(allowed),
+            )
+            .values(status=status, content=content, updated_at=func.now())
+            .returning(*_MESSAGE_FIELDS)
+        )
+        with self.db.write() as conn:
+            row = conn.execute(query).mappings().one_or_none()
+            if row is None:
+                return None
+            if status == MessageStatus.COMPLETED:
+                self._touch_conversation(conn, conversation_id)
+            return MessageResponse.model_validate(row)

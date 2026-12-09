@@ -3,6 +3,9 @@ import logging
 from pathlib import Path
 
 ERRORS = {
+    'CONVERSATION_NOT_FOUND': (404, '대화를 찾을 수 없습니다.'),
+    'MESSAGE_NOT_FOUND': (404, '메시지를 찾을 수 없습니다.'),
+    'MESSAGE_CONFLICT': (409, '현재 상태에서 메시지 작업을 수행할 수 없습니다.'),
     'REPORT_NOT_FOUND': (404, '보고서를 찾을 수 없습니다.'),
     'REPORT_CONFLICT': (409, '보고서 Revision 또는 유형이 변경되었습니다. 다시 조회하세요.'),
     'DB_SCHEMA_MISMATCH': (503, '데이터베이스 스키마가 보고서 저장 계약과 일치하지 않습니다.'),

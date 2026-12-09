@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import aclosing
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -44,6 +44,7 @@ class AgentService:
         *,
         request_id: str | None = None,
         meter: Meter | None = None,
+        history: Sequence[tuple[str, str]] = (),
     ) -> AsyncGenerator[str, None]:
         request_id = request_id or str(uuid4())
         meter = meter or Meter(self.settings)
@@ -53,7 +54,7 @@ class AgentService:
         try:
             agent = create_agent(model=self.model_factory(), tools=tools, middleware=middleware)
             stream = agent.astream(
-                {'messages': [('user', question)]},
+                {'messages': [*history, ('user', question)]},
                 stream_mode='messages',
                 version='v2',
             )
