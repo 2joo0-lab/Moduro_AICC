@@ -3,7 +3,7 @@ from sqlalchemy.orm import Session
 
 from app.models.conversation import Conversation
 from app.models.session import ClientSession
-from app.schemas.conversations import ConversationListItem, ConversationListResponse
+from app.schemas.conversations import ConversationListItem, ConversationListResponse, ConversationDetailItem
 
 
 def schema_check(db):
@@ -92,9 +92,15 @@ class ConversationRepository:
                     for row in session.execute(query).mappings()
                 ]
 
-    def get(self, token_hash: str, conversation_id: str) -> ConversationListItem | None:
+    def get(self, token_hash: str, conversation_id: str) -> ConversationDetailItem | None:
         query = (
-            select(Conversation.id, Conversation.title)
+            select(
+                Conversation.id, Conversation.title,
+                Conversation.channel, Conversation.status,
+                Conversation.summary, Conversation.created_at,
+                Conversation.updated_at, Conversation.ended_at,
+                Conversation.deleted_at
+            )
             .join(ClientSession, Conversation.client_session_id == ClientSession.id)
             .where(
                 ClientSession.token_hash == token_hash,
@@ -106,4 +112,4 @@ class ConversationRepository:
         with self.db.read() as conn:
             with Session(bind=conn) as session:
                 result = session.execute(query).mappings().one_or_none()
-                return dict(result) if result is not None else None
+                return ConversationDetailItem.model_validate(result)
