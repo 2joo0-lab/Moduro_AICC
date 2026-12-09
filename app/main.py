@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from app.api.chat import router as chat_router
 from app.api.conversations import router as conversation_router
+from app.api.messages import router as message_router
 from app.api.sessions import router as session_router
 from app.core.preflight import HealthStatus
 from app.services.errors import ServiceError, log_request_error
@@ -47,7 +48,12 @@ def create_app(runtime_factory: Callable[[], Runtime] | None = None) -> ChatbotA
             yield
         finally:
             if 'runtime' in holder:
-                holder.pop('runtime').close()
+                runtime = holder.pop('runtime')
+                try:
+                    if messages := getattr(runtime, 'messages', None):
+                        await messages.shutdown()
+                finally:
+                    runtime.close()
 
     app = ChatbotApp(title='Chatbot', version='1.3', lifespan=lifespan)
     app.get_runtime = get_runtime
@@ -55,6 +61,7 @@ def create_app(runtime_factory: Callable[[], Runtime] | None = None) -> ChatbotA
     app.include_router(chat_router)
     app.include_router(session_router)
     app.include_router(conversation_router)
+    app.include_router(message_router)
 
     @app.exception_handler(ServiceError)
     async def known(request,exc):
