@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING
@@ -91,6 +92,12 @@ class SessionService:
         )
 
         response.headers['Cache-Control'] = 'no-store'
+
+    def get_active_token(self, cookies: Mapping[str, str]) -> str | None:
+        token = cookies.get(SESSION_COOKIE)
+        if token is not None and self.is_active(token):
+            return token
+        return None
 
     def is_active(self, token: str | None) -> bool:
         if token is None or re.fullmatch(r'[A-Za-z0-9_-]{43}', token) is None:
