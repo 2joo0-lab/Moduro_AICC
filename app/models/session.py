@@ -2,12 +2,9 @@ from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import CheckConstraint, DateTime, String, Uuid, text, Index
-from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
-
-class Base(DeclarativeBase):
-    pass
+from app.db.base import Base
 
 
 class ClientSession(Base):
@@ -27,4 +24,3 @@ class ClientSession(Base):
     last_active_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"), nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    session_metadata: Mapped[dict[str, object] | None] = mapped_column("metadata", JSONB(none_as_null=True), nullable=True)
