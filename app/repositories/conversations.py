@@ -1,0 +1,89 @@
+from sqlalchemy import delete, func, inspect, select
+from sqlalchemy.orm import Session
+
+from app.models.conversation import Conversation
+from app.models.session import ClientSession
+
+
+def schema_check(db):
+    with db.engine.connect() as connection:
+        expected = Conversation.__table__
+        inspector = inspect(connection)
+
+        if not inspector.has_table(expected.name, schema=expected.schema):
+            raise RuntimeError(f"세션 테이블이 없습니다. {expected.fullname}")
+
+        actual_columns = {
+            column["name"]: column
+            for column in inspector.get_columns(
+                expected.name,
+                schema=expected.schema,
+            )
+        }
+
+        errors = []
+
+        for column in expected.columns:
+            actual = actual_columns.get(column.name)
+            if actual is None:
+                errors.append(f"{column.name} 컬럼 누락")
+                continue
+
+            if actual["nullable"] != column.nullable:
+                errors.append(f"{column.name} NULL 허용 여부 불일치")
+
+        actual_pk = inspector.get_pk_constraint(
+            expected.name,
+            schema=expected.schema,
+        ).get("constrained_columns") or []
+
+        if list(expected.primary_key.columns.keys()) != [
+            expected.columns[name].key for name in actual_pk if name in expected.columns
+        ] or len(actual_pk) != len(expected.primary_key.columns):
+            errors.append("기본 키 컬럼 또는 순서 불일치")
+
+        if errors:
+            raise RuntimeError(", ".join(errors))
+
+
+class ConversationRepository:
+    def __init__(self, db, scope):
+        self.db = db
+        self.scope = scope
+
+    def check_schema(self):
+        return schema_check(self.db)
+
+    def create(self, token_hash):
+        query = select(ClientSession.id).where(
+            ClientSession.token_hash == token_hash,
+            ClientSession.expires_at > func.now()
+        )
+
+        with self.db.write() as conn:
+            with Session(bind=conn) as session:
+                session_id = session.execute(query).scalar_one_or_none()
+                if session_id is None:
+                    return None
+
+                conversation = Conversation(client_session_id=session_id)
+                print(Conversation.metadata is ClientSession.metadata)
+                print(list(Conversation.metadata.tables))
+                session.add(conversation)
+                session.flush()
+
+                return {"id": conversation.id}
+
+    def list_conversations(self, token_hash: str) -> list[dict[str,object]]:
+        query = (
+            select(Conversation.id, Conversation.title)
+            .join(ClientSession, Conversation.client_session_id == ClientSession.id)
+            .where(
+                ClientSession.token_hash == token_hash,
+                ClientSession.expires_at > func.now()
+            )
+        )
+
+        with self.db.read() as conn:
+            with Session(bind=conn) as session:
+                return [dict(row) for row in session.execute(query).mappings()]
