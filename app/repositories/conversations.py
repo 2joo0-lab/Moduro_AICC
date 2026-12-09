@@ -3,7 +3,13 @@ from sqlalchemy.orm import Session
 
 from app.models.conversation import Conversation
 from app.models.session import ClientSession
-from app.schemas.conversations import ConversationListItem, ConversationListResponse, ConversationDetailItem, ConversationStatus
+from app.schemas.conversations import (
+    ConversationDetailItem,
+    ConversationListEntry,
+    ConversationListItem,
+    ConversationListResponse,
+    ConversationStatus,
+)
 
 
 def schema_check(db):
@@ -75,9 +81,12 @@ class ConversationRepository:
 
                 return ConversationListItem(id=conversation.id, title=conversation.title)
 
-    def list_conversations(self, token_hash: str) -> ConversationListResponse:
-        query = (
-            select(Conversation.id, Conversation.title)
+    def list_conversations(self, token_hash: str, *, limit: int, offset: int) -> ConversationListResponse:
+        matching = (
+            select(
+                Conversation.id, Conversation.title, Conversation.status,
+                Conversation.created_at, Conversation.updated_at,
+            )
             .join(ClientSession, Conversation.client_session_id == ClientSession.id)
             .where(
                 ClientSession.token_hash == token_hash,
@@ -85,13 +94,21 @@ class ConversationRepository:
                 Conversation.deleted_at.is_(None),
             )
         )
+        count_query = select(func.count()).select_from(matching.subquery())
+        page_query = (
+            matching.order_by(Conversation.updated_at.desc(), Conversation.id.desc())
+            .limit(limit)
+            .offset(offset)
+        )
 
         with self.db.read() as conn:
             with Session(bind=conn) as session:
-                return [
-                    ConversationListItem.model_validate(row)
-                    for row in session.execute(query).mappings()
+                total = session.execute(count_query).scalar_one()
+                items = [
+                    ConversationListEntry.model_validate(row)
+                    for row in session.execute(page_query).mappings()
                 ]
+                return ConversationListResponse(items=items, total=total, limit=limit, offset=offset)
 
     def get(self, token_hash: str, conversation_id: str) -> ConversationDetailItem | None:
         query = (
