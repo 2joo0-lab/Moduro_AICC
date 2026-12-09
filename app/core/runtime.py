@@ -12,6 +12,8 @@ from app.services.sessions import SessionService, WriteScope as SessionWriteScop
 from app.services.conversations import ConversationService, WriteScope as ConversationWriteScope
 from app.repositories.sessions import SessionRepository
 from app.repositories.conversations import ConversationRepository
+from app.repositories.messages import MessageRepository
+from app.services.messages import MessageService
 
 # FastAPI가 첫 요청에서 런타임을 생성하고 프로세스 안에서 재사용한다.
 class Runtime:
@@ -43,6 +45,7 @@ class Runtime:
             ConversationRepository(self.db, ConversationWriteScope.load(ROOT / 'outputs' / 'write_scope.txt')),
             self.settings,
         )
+        self.messages = None if self.db is None else MessageService(MessageRepository(self.db), self.agent)
 
     def health(self) -> HealthStatus:
         # Health Check는 실제 모델 로드나 유료 API 호출이 아니다.
