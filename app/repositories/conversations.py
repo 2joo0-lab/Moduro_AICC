@@ -3,7 +3,7 @@ from sqlalchemy.orm import Session
 
 from app.models.conversation import Conversation
 from app.models.session import ClientSession
-from app.schemas.conversations import ConversationListItem, ConversationListResponse, ConversationDetailItem
+from app.schemas.conversations import ConversationListItem, ConversationListResponse, ConversationDetailItem, ConversationStatus
 
 
 def schema_check(db):
@@ -55,7 +55,7 @@ class ConversationRepository:
     def check_schema(self):
         return schema_check(self.db)
 
-    def create(self, token_hash):
+    def create(self, token_hash: str) -> ConversationListItem | None:
         query = select(ClientSession.id).where(
             ClientSession.token_hash == token_hash,
             ClientSession.expires_at > func.now()
@@ -73,7 +73,7 @@ class ConversationRepository:
                 session.add(conversation)
                 session.flush()
 
-                return {"id": conversation.id}
+                return ConversationListItem(id=conversation.id, title=conversation.title)
 
     def list_conversations(self, token_hash: str) -> ConversationListResponse:
         query = (
@@ -130,7 +130,37 @@ class ConversationRepository:
                 Conversation.deleted_at.is_(None),
                 active_session,
             )
-            .values(deleted_at=func.now())
+            .values(
+                deleted_at=func.now(),
+                updated_at=func.now()
+            )
+            .returning(Conversation.id)
+        )
+
+        with self.db.write() as conn:
+            with Session(bind=conn) as session:
+                return session.execute(query).scalar_one_or_none() is not None
+
+
+    def close(self, token_hash: str, conversation_id: str) -> bool:
+        active_session = select(ClientSession.id).where(
+            ClientSession.id == Conversation.client_session_id,
+            ClientSession.token_hash == token_hash,
+            ClientSession.expires_at > func.now(),
+        ).exists()
+        query = (
+            update(Conversation)
+            .where(
+                Conversation.id == conversation_id,
+                Conversation.deleted_at.is_(None),
+                Conversation.ended_at.is_(None),
+                active_session,
+            )
+            .values(
+                ended_at=func.now(),
+                updated_at=func.now(),
+                status=ConversationStatus.COMPLETED
+            )
             .returning(Conversation.id)
         )
 
