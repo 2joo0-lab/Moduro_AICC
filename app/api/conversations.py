@@ -5,7 +5,7 @@ from fastapi.responses import Response
 
 from app.schemas.conversations import (
     ConversationListResponse,
-    ConversationResponse,
+    ConversationListItem,
     ConversationTitleUpdate,
 )
 from app.services.conversations import ConversationService
@@ -55,7 +55,7 @@ def _not_found() -> HTTPException:
 
 
 @router.post('', status_code=status.HTTP_201_CREATED)
-def create_conversation(token: CurrentToken, conversations: Conversations) -> ConversationResponse:
+def create_conversation(token: CurrentToken, conversations: Conversations) -> ConversationListItem:
     conversation = conversations.create(token)
     if conversation is None:
         raise _invalid_session()
@@ -68,7 +68,7 @@ def list_conversations(token: CurrentToken, conversations: Conversations) -> Con
 
 
 @router.get('/{id}')
-def get_conversation(id: str, token: CurrentToken, conversations: Conversations) -> ConversationResponse:
+def get_conversation(id: str, token: CurrentToken, conversations: Conversations) -> ConversationListItem:
     conversation = conversations.get(token, id)
     if conversation is None:
         raise _not_found()
@@ -78,7 +78,7 @@ def get_conversation(id: str, token: CurrentToken, conversations: Conversations)
 @router.patch('/{id}')
 def update_conversation_title(
     id: str, body: ConversationTitleUpdate, token: CurrentToken, conversations: Conversations
-) -> ConversationResponse:
+) -> ConversationListItem:
     conversation = conversations.update_title(token, id, body.title)
     if conversation is None:
         raise _not_found()
