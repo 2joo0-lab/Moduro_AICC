@@ -3,6 +3,7 @@ from typing import TYPE_CHECKING
 from fastapi import APIRouter, HTTPException, Request, status
 from fastapi.responses import Response
 
+from app.schemas.sessions import SessionStatusResponse
 from app.services.sessions import SESSION_COOKIE
 
 if TYPE_CHECKING:
@@ -24,7 +25,7 @@ def create_session(request: Request, response: Response) -> None:
 
 
 @router.get('/current')
-def get_session_status(request: Request, response: Response) -> dict[str, bool]:
+def get_session_status(request: Request, response: Response) -> SessionStatusResponse:
     token = request.cookies.get(SESSION_COOKIE)
     if token is None or not service(request).is_active(token):
         raise HTTPException(
@@ -33,7 +34,7 @@ def get_session_status(request: Request, response: Response) -> dict[str, bool]:
             headers={'Cache-Control': 'no-store'},
         )
     response.headers['Cache-Control'] = 'no-store'
-    return {'valid': True}
+    return SessionStatusResponse(valid=True)
 
 
 @router.delete('/current', status_code=status.HTTP_204_NO_CONTENT)
