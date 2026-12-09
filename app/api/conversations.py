@@ -92,6 +92,7 @@ def delete_conversation(id: str, token: CurrentToken, conversations: Conversatio
         raise _not_found()
 
 
-@router.post('/{id}/close', status_code=status.HTTP_501_NOT_IMPLEMENTED)
-def close_conversation(id: str) -> None:
-    raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED)
+@router.post('/{id}/close', status_code=status.HTTP_204_NO_CONTENT)
+def close_conversation(id: str, token: CurrentToken, conversations: Conversations) -> None:
+    if not conversations.close(token, id):
+        raise _not_found()
