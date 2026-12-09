@@ -1,4 +1,4 @@
-from sqlalchemy import delete, func, inspect, select
+from sqlalchemy import func, inspect, select, update
 from sqlalchemy.orm import Session
 
 from app.models.conversation import Conversation
@@ -81,7 +81,8 @@ class ConversationRepository:
             .join(ClientSession, Conversation.client_session_id == ClientSession.id)
             .where(
                 ClientSession.token_hash == token_hash,
-                ClientSession.expires_at > func.now()
+                ClientSession.expires_at > func.now(),
+                Conversation.deleted_at.is_(None),
             )
         )
 
@@ -106,10 +107,33 @@ class ConversationRepository:
                 ClientSession.token_hash == token_hash,
                 ClientSession.expires_at > func.now(),
                 Conversation.id == conversation_id,
+                Conversation.deleted_at.is_(None),
             )
         )
 
         with self.db.read() as conn:
             with Session(bind=conn) as session:
                 result = session.execute(query).mappings().one_or_none()
-                return ConversationDetailItem.model_validate(result)
+                return ConversationDetailItem.model_validate(result) if result is not None else None
+
+
+    def soft_delete(self, token_hash: str, conversation_id: str) -> bool:
+        active_session = select(ClientSession.id).where(
+            ClientSession.id == Conversation.client_session_id,
+            ClientSession.token_hash == token_hash,
+            ClientSession.expires_at > func.now(),
+        ).exists()
+        query = (
+            update(Conversation)
+            .where(
+                Conversation.id == conversation_id,
+                Conversation.deleted_at.is_(None),
+                active_session,
+            )
+            .values(deleted_at=func.now())
+            .returning(Conversation.id)
+        )
+
+        with self.db.write() as conn:
+            with Session(bind=conn) as session:
+                return session.execute(query).scalar_one_or_none() is not None
