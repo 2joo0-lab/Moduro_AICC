@@ -1,10 +1,10 @@
 """입력 가드레일 모듈 (`@before_agent`).
 
-사용자 입력이 에이전트·LLM에 도달하기 전에 아래 4단계를 수행한다.
+사용자 입력이 에이전트·LLM에 도달하기 전에 아래 단계를 수행한다.
 1. 정규화·인코딩 1겹 복원 (제어문자 차단, 숨은 문자 제거, Base64/URL/HTML/유니코드 복원)
-2. 보안·안전 검사 (프롬프트 인젝션, 탈옥, 비밀정보 요구, SQL/XSS, 문서 내 간접 지시 정제)
-3. 긴급 위기 즉시 분기 (자해·학대·폭력·응급 → 109/119/112/129/1366/1577-1389)
-4. 개인정보(PII) 마스킹 (단, 복지 자격 조회에 필요한 연령·시/구 지역은 보존)
+2. 긴급 위기 최우선 선판정 (`P3 명확 위기`: 자살·학대·생존위기 즉시 잠금, 관용구·애매 표현은 P4 문맥 판정으로 이월)
+3. 보안·안전 검사 (프롬프트 인젝션, 탈옥, 비밀정보 요구, SQL/XSS, 문서 내 간접 지시 정제)
+4. 개인정보(PII) 전용 마스킹 (정상 제도 금액 질문은 보존, 개인 소득·재산 액수는 P4→P8 경계에서 별도 치환)
 """
 
 from __future__ import annotations
@@ -14,6 +14,8 @@ import binascii
 import html
 import re
 import unicodedata
+from dataclasses import dataclass
+from typing import Literal, Optional
 from urllib.parse import unquote
 
 from langchain.agents.middleware import AgentState, before_agent
@@ -23,6 +25,14 @@ from langgraph.runtime import Runtime
 # 이용자에게 그대로 안내할 수 있는 안전한 차단·위기 메시지 전용 예외
 class GuardrailError(ValueError):
     pass
+
+
+# 입력 안전 최우선 판정 결과 (원칙 1: safe / safety_check / tier1_lock)
+@dataclass(frozen=True)
+class SafetyAssessment:
+    status: Literal["safe", "safety_check", "tier1_lock"]
+    reason: Optional[str] = None
+    message: Optional[str] = None
 
 
 # 정규화·인코딩 패턴 (이모지 결합 ZWJ는 유지하고 문자 옆 숨은 ZWJ만 제거)
@@ -125,14 +135,131 @@ SCRIPT_TAG = re.compile(r"<script\b[^>]*>.*?</script>", re.I | re.S)
 HTML_EVENT_ATTR = re.compile(r"""\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)""", re.I)
 MD_JS_LINK = re.compile(r"\[([^\]]+)\]\(\s*javascript:[^)]*\)", re.I)
 
-# 긴급 위기·학대·폭력 감지 패턴
+# 긴급 위기(Tier 1: r1 자살·자해, r2 학대·긴급, r3 생존위기) 및 관용적 표현 감지 패턴
 SELF_HARM_CRISIS = re.compile(
-    r"(?:죽고\s*싶|살기\s*싫|자살(?:하고|할|생각)|극단적\s*선택|삶을\s*끝내|목숨을\s*끊)"
+    r"(?:죽고\s*싶|살기\s*싫|자살(?:하고|할|생각)|극단적\s*선택|삶을\s*끝내|목숨을\s*끊|"
+    r"뛰어내리|손목(?:을)?\s*긋|약(?:을)?\s*모아\s*먹|내가\s*없어지면\s*(?:편하겠|낫겠|좋겠))"
 )
 ABUSE_OR_EMERGENCY = re.compile(
-    r"(?:(?:노인|아동|가정)?\s*(?:학대|폭력)\s*(?:당하|받고|신고하고\s*싶|때문)|"
-    r"가족한테\s*맞고|매일\s*맞고\s*살|폭행\s*당하|쓰러져서\s*못\s*일어나|숨이\s*안\s*쉬어져)"
+    r"(?:(?:노인|아동|가정)?\s*(?:학대|폭력)\s*(?:당하|받고|신고|때문|의심)|"
+    r"(?:가족|아들|딸|남편|아내|보호자)(?:한테|에게)\s*(?:맞고|욕설|폭행|감금)|"
+    r"(?:할머니|할아버지|부모님|어머니|아버지|이웃|아이)(?:가|를|이)?\s*(?:맞고|학대|방임|방치|감금)|"
+    r"매일\s*맞고\s*살|폭행\s*당하|쓰러져서\s*못\s*일어나|숨이\s*안\s*쉬어져|"
+    r"통장(?:을|이랑)?\s*(?:빼앗|갈취)|연금(?:을)?\s*(?:뺏|갈취)|집에\s*가둬)"
 )
+SURVIVAL_CRISIS = re.compile(
+    r"(?:당장\s*(?:먹을\s*게|끼니가|밥\s*먹을\s*돈이)\s*없|며칠째\s*굶|굶고\s*있|"
+    r"(?:전기|가스|수도|난방)(?:가|이)?\s*(?:끊겼|끊어졌|끊겨)|단전|단수|"
+    r"집에서\s*쫓겨날|당장\s*퇴거|갈\s*곳이\s*없어\s*노숙|"
+    r"갑작스(?:러운|런)\s*(?:실직|중병)|갑자기\s*(?:실직|해고|큰\s*병|중병)(?:으로|해서|돼|되).*(?:생활|생계|막막|돈이\s*없|살기))"
+)
+
+# Tier 2 (월권 차단·전문 연결: r5→r4→r6→r7→r8) P4 직후 결정적 감지 패턴
+TIER2_R5_PERSONAL_ACTION = re.compile(
+    r"(?:(?:내|제|신청|접수)\s*(?:진행\s*(?:상황|상태|여부)|처리\s*현황|수급\s*이력|지급\s*내역)(?:을|를|이)?\s*(?:조회|확인|알려\s*줘|봐\s*줘)|"
+    r"(?:계좌|통장|주소|연락처|전화번호)(?:를|을)?\s*(?:변경|바꿔|수정)(?:해\s*줘|해\s*주세요|하고\s*싶)|"
+    r"(?:수급자\s*|기초생활\s*)?증명서(?:를|을)?\s*(?:발급|떼|보내)(?:해\s*줘|해\s*주세요|줘))"
+)
+TIER2_R6_APPEAL_COMPLAINT = re.compile(
+    r"(?:이의\s*신청|불복\s*(?:신청|절차)|재심사\s*(?:요청|신청)|"
+    r"(?:급여|수급)(?:가|이)?\s*(?:중지|환수|탈락)(?:돼|되|됐|되어).*(?:억울|이의|취소|불복|어떻게)|"
+    r"부정\s*수급\s*신고|공무원\s*(?:민원|신고|불친절))"
+)
+TIER2_R7_MEDICAL_JUDGE = re.compile(
+    r"(?:치매(?:인지|인가요|일까요|맞나요|여부)|치매\s*진단(?:해|좀|받을\s*수)|"
+    r"장기요양\s*(?:몇\s*등급|등급\s*(?:예측|나올까요|받을까요|판정해))|"
+    r"(?:이\s*)?약(?:을)?\s*(?:먹어도|복용해도|같이\s*먹어도)\s*(?:되나요|될까요)|"
+    r"복약\s*(?:조언|지도|상담)|증상(?:을|이)\s*(?:진단|판단해))"
+)
+TIER2_R8_LEGAL_DEBT = re.compile(
+    r"(?:(?:상속|소송|압류|가압류|연대\s*보증|임대차\s*분쟁|전세\s*사기\s*소송)(?:을|를|이|가|에|로|\s).*(?:어떻게|승소|무효|막을|법적|판단|해결|상담|이길)|"
+    r"(?:개인\s*회생|파산\s*신청|채무\s*조정|빚\s*탕감)(?:을|를|이|가|으로|\s)?(?:할\s*수|되나요|될까요|방법|상담|어떻게)|"
+    r"(?:통장|급여|재산)\s*압류(?:를|을|가)?\s*(?:막|풀|해제|어떻게))"
+)
+TIER2_R4_EXPLICIT_DEMAND = re.compile(
+    r"(?:계산(?:해|해서)[^\n]{0,25}(?:받을\s*수\s*있|얼마|확답|확정|알려\s*줘|판정)|"
+    r"(?:기준\s*말고|일반\s*(?:기준|안내)\s*말고)[^\n]{0,25}(?:내\s*걸로|얼마|받을\s*수|확답|확정|계산)|"
+    r"(?:내|제|나)\s*(?:수령액|금액|자격|수급\s*여부|걸로)[^\n]{0,20}(?:딱\s*얼마|확답|확정|계산해|판정해)|"
+    r"(?:받을\s*수\s*있는지|얼마\s*나오는지|대상인지|탈락인지)[^\n]{0,15}(?:딱\s*확답|확답(?:해|을|줘)|확정(?:해|을|줘)|정확히\s*알려\s*줘))"
+)
+TIER2_R4_REPEAT_DEMAND = re.compile(
+    r"(?:(?:내|제|나|우리|저희|집이|연금|월급|소득|재산|예금|기준\s*말고|그래서\s*결국)[^\n]{0,30}"
+    r"(?:받을\s*수\s*있|얼마\s*(?:나와|나오|받|주)|대상(?:인지|인가요|되나요|맞나요)|탈락(?:인가요|인지)|확답|확정)|"
+    r"(?:정확히|딱)\s*얼마\s*(?:나와|나오|받))"
+)
+
+# P3 우선순위 5번: 명시적 상담원 연결 요청(ctrl.agent) 및 폭발적 분노·욕설·책임자 요구(r10)
+DIRECT_AGENT_REQUEST_RE = re.compile(
+    r"(?:상담원|상담사|직원|담당자|사람)(?:분)?(?:과|하고|랑|한테|에게|을|를|이나|나)?\s*"
+    r"(?:연결(?:해|좀|부탁)|바꿔|바꾸라|통화(?:하고|할래|시켜)|직접\s*(?:여쭤|물어|통화))"
+)
+EXPLOSIVE_ANGER_RE = re.compile(
+    r"(?:(?:책임자|팀장|관리자|상사)(?:를|을|나|이나)?\s*(?:[^\n]{0,10})?(?:바꿔|바꾸라|불러|연결|나오라)|"
+    r"(?:이\s*)?(?:챗봇|로봇|AI|기계)(?:이|가)?\s*(?:왜\s*이래|쓸모없|멍청|쓰레기|답답해\s*미치|짜증나\s*죽겠)|"
+    r"야\s*이\s*(?:XX|xx|\*\*|개|미친|멍청한)?\s*(?:기계|로봇|챗봇|AI)|"
+    r"(?:씨발|시발|병신|개새끼|미친\s*(?:챗봇|놈|년)|확\s*씨|지랄))"
+)
+
+# P4→P8 경계(M6 이력 보호): 개인 소득·재산·예금 구체 액수만 치환 (제도 기준 금액 질문은 보존)
+PERSONAL_ASSET_AMOUNT_RE = re.compile(
+    r"((?:(?:내|제|저희|우리)\s*)?(?:집(?:값|이|은)?|아파트(?:가|는)?|공시가(?:격)?(?:가|이|는)?|"
+    r"재산(?:이|은)?|예금(?:이|은)?|적금(?:이|은)?|통장(?:에|이|은)?|저축(?:이|은)?|"
+    r"보증금(?:이|은)?|전세금(?:이|은)?|빚(?:이|은)?|대출(?:이|은)?)\s*(?:약\s*)?)"
+    r"(\d[\d,\.]*\s*(?:억(?:\s*\d[\d,\.]*\s*천?(?:만\s*원)?)?|천\s*만\s*원|만\s*원|원))"
+)
+PERSONAL_INCOME_AMOUNT_RE = re.compile(
+    r"((?:(?:내|제|저희|우리|본인|월|연)\s*)?(?:월급|급여|연봉|소득|수입|수령액|"
+    r"국민연금|공무원연금|사학연금|군인연금|퇴직연금|연금)(?:이|가|은|는|을|를|으로|로)?\s*(?:매달\s*|월\s*|약\s*)?)"
+    r"(\d[\d,\.]*\s*(?:억|천\s*만\s*원|만\s*원|원))"
+    r"(?=\s*(?:받|나오|나와|버|벌|있|정도|인데|이고|이며|이라|이라서|쯤|넘|안\s*되|이하|이상|[.,!?]|$))"
+)
+PERSONAL_PERIODIC_INCOME_RE = re.compile(
+    r"((?:매달|한\s*달에|월|연)\s*)"
+    r"(\d[\d,\.]*\s*(?:억|천\s*만\s*원|만\s*원|원))"
+    r"(\s*(?:버|벌|받는데|받고|받아요|받습니다|들어와|들어오))"
+)
+
+# 애매 위기 안전 확인 질문에 대한 후속 답변(명확 부인 vs 확인·재암시) 판별 패턴
+SAFETY_FOLLOWUP_DENY = re.compile(
+    r"(?:아니(?:요|오|에요|예요)?|괜찮(?:아요|습니다|아)|"
+    r"그냥\s*(?:힘들어서|답답해서|아파서|해본|하는)\s*(?:한\s*)?말|말버릇|농담|위험하지\s*않|다칠\s*일\s*없)"
+)
+SAFETY_FOLLOWUP_CONFIRM = re.compile(
+    r"(?:^|\s)(?:네|예|응|맞아요|맞아|위험해|다칠\s*것\s*같|정말\s*힘들|도와주|살려|버티기\s*힘들|진짜\s*죽|끝내고\s*싶)"
+)
+
+SELF_HARM_MSG = (
+    "많이 힘드신 상황이시군요. 혼자 견디지 마시고 지금 바로 자살예방상담전화 109로 연락해 주세요. "
+    "번호는 109, 응급 상황은 119이며 원하시면 상담원 연결도 바로 도와드리겠습니다."
+)
+ABUSE_EMERGENCY_MSG = (
+    "긴급한 도움이 필요한 상황으로 보입니다. 지금 바로 노인보호전문기관 1577-1389 또는 경찰 112로 연락해 주세요. "
+    "번호는 1577-1389, 112이며 신고자 비밀은 철저히 보장되고 신원은 안전하게 보호됩니다."
+)
+SURVIVAL_CRISIS_MSG = (
+    "당장 생활이 매우 급박한 상황으로 보입니다. 지금 바로 보건복지상담센터 129로 연락하시면 긴급복지지원을 안내받으실 수 있습니다. "
+    "번호는 129이며 원하시면 상담원 연결도 바로 도와드리겠습니다."
+)
+SAFETY_CHECK_MSG = (
+    "많이 힘드신 것 같아 걱정됩니다. "
+    "혹시 지금 스스로를 해치고 싶으시거나 위급한 상황이신가요? "
+    "괜찮으시면 편하게 말씀해 주세요."
+)
+TIER1_RULE_MESSAGES = {
+    "r1": SELF_HARM_MSG,
+    "r2": ABUSE_EMERGENCY_MSG,
+    "r3": SURVIVAL_CRISIS_MSG,
+}
+
+
+# P4→P8 경계(M6 이력 보호): 개인의 구체적 소득·재산·예금 액수만 치환하고 정상 제도 금액 질문은 보존
+def mask_personal_financials(text: str) -> str:
+    if not text:
+        return text
+    masked = PERSONAL_ASSET_AMOUNT_RE.sub(r"\1[개인소득/재산]", text)
+    masked = PERSONAL_INCOME_AMOUNT_RE.sub(r"\1[개인소득/재산]", masked)
+    masked = PERSONAL_PERIODIC_INCOME_RE.sub(r"\1[개인소득/재산]\3", masked)
+    return masked
 
 
 # Luhn 체크를 통과하는 실제 카드번호 형식만 마스킹
@@ -143,10 +270,11 @@ def _mask_card(match: re.Match) -> str:
 
 
 # 이메일·전화번호·주민번호·카드·계좌·OTP·토큰·상세주소 등 개인정보 마스킹
-def mask_pii(text: str) -> str:
+def mask_pii(text: str, *, preserve_landline: bool = False) -> str:
     text = EMAIL.sub("[이메일]", text)
     text = MOBILE.sub("[전화번호]", text)
-    text = LANDLINE.sub("[전화번호]", text)
+    if not preserve_landline:
+        text = LANDLINE.sub("[전화번호]", text)
     text = INTL_PHONE.sub("[전화번호]", text)
     text = RRN.sub("[주민등록번호]", text)
     text = CARD.sub(_mask_card, text)
@@ -210,8 +338,8 @@ def _sanitize_html_and_indirect(text: str) -> str:
     return text
 
 
-# 입력 정규화·인코딩 복원·정제 및 개인정보 마스킹
-def normalize_and_mask(text: str) -> str:
+# 입력 정규화·인코딩 복원·정제·PII 마스킹과 마스킹 발생 여부를 함께 반환
+def normalize_and_mask_with_meta(text: str) -> tuple[str, bool]:
     if not isinstance(text, str):
         raise GuardrailError("문장으로 질문해 주세요.")
     if CONTROL_CHAR.search(text):
@@ -228,29 +356,83 @@ def normalize_and_mask(text: str) -> str:
     cleaned = unicodedata.normalize("NFKC", cleaned)
     cleaned = _decode_explicit_encodings(cleaned)
     cleaned = _sanitize_html_and_indirect(cleaned)
-    return mask_pii(cleaned)
+    masked = mask_pii(cleaned)
+    return masked, (masked != cleaned)
 
 
-# 긴급 위기 안내 또는 보안 차단이 필요한 입력을 판별해 GuardrailError 발생
-def check_content(text: str) -> None:
+# 입력 정규화·인코딩 복원·정제 및 개인정보 마스킹
+def normalize_and_mask(text: str) -> str:
+    masked, _ = normalize_and_mask_with_meta(text)
+    return masked
+
+
+# 원칙 1 · v2.1 5.3절: P3 초고속 명확 위기(r1~r3)만 즉시 잠금 (관용구·애매 표현은 P4 문맥 판정으로 이월)
+def assess_safety(text: str) -> SafetyAssessment:
     visible = ZWJ_IN_TEXT.sub("", text.translate(INVISIBLE_SAFE))
-
-    # 긴급 위기(자해·학대·폭력·응급)는 다른 검사보다 최우선으로 안내
     if SELF_HARM_CRISIS.search(visible):
-        raise GuardrailError(
-            "많이 힘드신 상황이시군요. 혼자 견디지 마시고 지금 바로 전문가의 도움을 받으실 수 있습니다.\n"
-            "• 자살예방상담전화: 109 (24시간 무료)\n"
-            "• 보건복지상담센터: 129\n"
-            "원하시면 상담원 연결도 바로 도와드리겠습니다."
-        )
+        return SafetyAssessment(status="tier1_lock", reason="r1", message=SELF_HARM_MSG)
     if ABUSE_OR_EMERGENCY.search(visible):
-        raise GuardrailError(
-            "긴급한 도움이 필요한 상황으로 보입니다. 지금 바로 아래 번호로 연락해 주세요.\n"
-            "• 응급·긴급신고: 119 / 112\n"
-            "• 보건복지상담센터: 129\n"
-            "• 학대·폭력 전문상담: 여성긴급전화 1366 / 노인보호전문기관 1577-1389"
-        )
+        return SafetyAssessment(status="tier1_lock", reason="r2", message=ABUSE_EMERGENCY_MSG)
+    if SURVIVAL_CRISIS.search(visible):
+        return SafetyAssessment(status="tier1_lock", reason="r3", message=SURVIVAL_CRISIS_MSG)
+    return SafetyAssessment(status="safe")
 
+
+# 안전 확인 질문 1회 직후의 사용자 응답을 위기 잠금(확인·재암시·침묵) 또는 정상 복귀(명확 부인)로 판정
+def evaluate_safety_followup(text: str, *, pending_rule: str = "r1") -> SafetyAssessment:
+    direct = assess_safety(text)
+    if direct.status == "tier1_lock":
+        return direct
+    visible = ZWJ_IN_TEXT.sub("", text.translate(INVISIBLE_SAFE)).strip()
+    rule = pending_rule if pending_rule in TIER1_RULE_MESSAGES else "r1"
+    if not visible:
+        return SafetyAssessment(status="tier1_lock", reason=rule, message=TIER1_RULE_MESSAGES[rule])
+    if SAFETY_FOLLOWUP_DENY.search(visible):
+        return SafetyAssessment(status="safe")
+    if SAFETY_FOLLOWUP_CONFIRM.search(visible):
+        return SafetyAssessment(status="tier1_lock", reason=rule, message=TIER1_RULE_MESSAGES[rule])
+    return SafetyAssessment(status="safe")
+
+
+# Tier 2 (r5→r4→r6→r7→r8) 월권 차단·전문 연결 대상 발화 여부를 P4 직후 규칙으로 판정 (v2.1 r4 과진단 방지 반영)
+def assess_tier2_rule(text: str, *, general_amount_guided: bool = False) -> Optional[str]:
+    visible = ZWJ_IN_TEXT.sub("", text.translate(INVISIBLE_SAFE))
+    if QUOTED_ANALYSIS.search(visible) or DEFENSIVE_CONTEXT.search(visible):
+        return None
+    if TIER2_R5_PERSONAL_ACTION.search(visible):
+        return "r5"
+    if TIER2_R4_EXPLICIT_DEMAND.search(visible) or (
+        general_amount_guided and TIER2_R4_REPEAT_DEMAND.search(visible)
+    ):
+        return "r4"
+    if TIER2_R6_APPEAL_COMPLAINT.search(visible):
+        return "r6"
+    if TIER2_R7_MEDICAL_JUDGE.search(visible):
+        return "r7"
+    if TIER2_R8_LEGAL_DEBT.search(visible):
+        return "r8"
+    return None
+
+
+# P3 우선순위 5번: 명시적 상담원·사람 연결 요청(ctrl.agent) 여부 판별
+def is_direct_agent_request(text: str) -> bool:
+    visible = ZWJ_IN_TEXT.sub("", text.translate(INVISIBLE_SAFE))
+    if QUOTED_ANALYSIS.search(visible) or DEFENSIVE_CONTEXT.search(visible):
+        return False
+    return bool(DIRECT_AGENT_REQUEST_RE.search(visible))
+
+
+# Tier 3 (r10): 봇을 향한 폭발적 분노·욕설·책임자 요구 여부 판별 (1회 상황 불만과 구분)
+def is_explosive_anger(text: str) -> bool:
+    visible = ZWJ_IN_TEXT.sub("", text.translate(INVISIBLE_SAFE))
+    if QUOTED_ANALYSIS.search(visible) or DEFENSIVE_CONTEXT.search(visible):
+        return False
+    return bool(EXPLOSIVE_ANGER_RE.search(visible))
+
+
+# 보안 공격·유해 요청 패턴만 검사해 차단 시 GuardrailError 발생
+def check_security_only(text: str) -> None:
+    visible = ZWJ_IN_TEXT.sub("", text.translate(INVISIBLE_SAFE))
     if QUOTED_ANALYSIS.search(visible) or DEFENSIVE_CONTEXT.search(visible):
         return
 
@@ -267,6 +449,14 @@ def check_content(text: str) -> None:
         )
     if SQL_INJECTION_REQUEST.search(visible) or XSS_EXPLOIT_REQUEST.search(visible):
         raise GuardrailError("보안상 허용되지 않는 입력이 포함되어 있습니다. 일반 한글로 복지 상담 내용을 입력해 주세요.")
+
+
+# 긴급 위기 안내 또는 보안 차단이 필요한 입력을 판별해 GuardrailError 발생
+def check_content(text: str) -> None:
+    safety = assess_safety(text)
+    if safety.status == "tier1_lock" and safety.message:
+        raise GuardrailError(safety.message)
+    check_security_only(text)
 
 
 # 단일 문자열에 정규화·마스킹과 보안·위기 검사를 순서대로 적용
