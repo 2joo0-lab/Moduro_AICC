@@ -3,6 +3,7 @@ from sqlalchemy.orm import Session
 
 from app.models.conversation import Conversation
 from app.models.session import ClientSession
+from app.schemas.conversations import ConversationListItem, ConversationListResponse
 
 
 def schema_check(db):
@@ -74,7 +75,7 @@ class ConversationRepository:
 
                 return {"id": conversation.id}
 
-    def list_conversations(self, token_hash: str) -> list[dict[str,object]]:
+    def list_conversations(self, token_hash: str) -> ConversationListResponse:
         query = (
             select(Conversation.id, Conversation.title)
             .join(ClientSession, Conversation.client_session_id == ClientSession.id)
@@ -86,4 +87,23 @@ class ConversationRepository:
 
         with self.db.read() as conn:
             with Session(bind=conn) as session:
-                return [dict(row) for row in session.execute(query).mappings()]
+                return [
+                    ConversationListItem.model_validate(row)
+                    for row in session.execute(query).mappings()
+                ]
+
+    def get(self, token_hash: str, conversation_id: str) -> ConversationListItem | None:
+        query = (
+            select(Conversation.id, Conversation.title)
+            .join(ClientSession, Conversation.client_session_id == ClientSession.id)
+            .where(
+                ClientSession.token_hash == token_hash,
+                ClientSession.expires_at > func.now(),
+                Conversation.id == conversation_id,
+            )
+        )
+
+        with self.db.read() as conn:
+            with Session(bind=conn) as session:
+                result = session.execute(query).mappings().one_or_none()
+                return dict(result) if result is not None else None
