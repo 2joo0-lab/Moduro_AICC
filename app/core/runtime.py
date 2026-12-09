@@ -9,7 +9,9 @@ from app.db.repository import Repository
 from app.core.models import make_model
 from app.core.preflight import HealthStatus, preflight
 from app.services.sessions import SessionService, WriteScope as SessionWriteScope
+from app.services.conversations import ConversationService, WriteScope as ConversationWriteScope
 from app.repositories.sessions import SessionRepository
+from app.repositories.conversations import ConversationRepository
 
 # FastAPI가 첫 요청에서 런타임을 생성하고 프로세스 안에서 재사용한다.
 class Runtime:
@@ -35,6 +37,10 @@ class Runtime:
         )
         self.sessions = None if self.db is None else SessionService(
             SessionRepository(self.db, SessionWriteScope.load(ROOT / 'outputs' / 'write_scope.txt')),
+            self.settings,
+        )
+        self.conversations = None if self.db is None else ConversationService(
+            ConversationRepository(self.db, ConversationWriteScope.load(ROOT / 'outputs' / 'write_scope.txt')),
             self.settings,
         )
 
