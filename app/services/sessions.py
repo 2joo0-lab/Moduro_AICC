@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from secrets import token_urlsafe
 
+from app.schemas.sessions import SessionSchemaCheckResult
 from app.services.errors import ServiceError
 
 if TYPE_CHECKING:
@@ -27,13 +28,13 @@ def _hash_token(token: str) -> str:
 
 
 class WriteScope:
-    def __init__(self, prefix):
+    def __init__(self, prefix: str) -> None:
         if not re.fullmatch(r'\[WRITE-SESSION-[0-9a-f]{12}\] ', prefix):
             raise ValueError('invalid write scope')
         self.prefix=prefix
 
     @classmethod
-    def load(cls, path):
+    def load(cls, path: str | Path) -> WriteScope:
         path=Path(path)
         path.parent.mkdir(parents=True,exist_ok=True)
         try:
@@ -54,17 +55,13 @@ class SessionService:
         self.lock = Lock()
         self.schema_verified = False
 
-    def check_schema(self):
+    def check_schema(self) -> SessionSchemaCheckResult:
         with self.lock:
-            result = self.repo.check_schema()
+            self.repo.check_schema()
             self.schema_verified = True
+            return SessionSchemaCheckResult(write_scope=self.repo.scope.prefix)
 
-            return {
-                **result, 
-                'write_scope': self.repo.scope.prefix
-            }
-
-    def ensure_schema(self):
+    def ensure_schema(self) -> None:
         with self.lock:
             if not self.schema_verified:
                 self.repo.check_schema()
