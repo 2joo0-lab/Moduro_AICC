@@ -116,6 +116,35 @@ class ConversationRepository:
                 result = session.execute(query).mappings().one_or_none()
                 return ConversationDetailItem.model_validate(result) if result is not None else None
 
+    def update_title(
+        self, token_hash: str, conversation_id: str, title: str
+    ) -> ConversationListItem | None:
+        active_session = select(ClientSession.id).where(
+            ClientSession.id == Conversation.client_session_id,
+            ClientSession.token_hash == token_hash,
+            ClientSession.expires_at > func.now(),
+        ).exists()
+        query = (
+            update(Conversation)
+            .where(
+                Conversation.id == conversation_id,
+                Conversation.deleted_at.is_(None),
+                active_session,
+            )
+            .values(
+                title=title,
+                updated_at=func.now(),
+            )
+            .returning(Conversation.id, Conversation.title)
+        )
+
+        with self.db.write() as conn:
+            with Session(bind=conn) as session:
+                result = session.execute(query).mappings().one_or_none()
+                if result is None:
+                    return None
+                return ConversationListItem.model_validate(result)
+
 
     def soft_delete(self, token_hash: str, conversation_id: str) -> bool:
         active_session = select(ClientSession.id).where(
