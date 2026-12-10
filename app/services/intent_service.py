@@ -16,6 +16,11 @@ from typing import TYPE_CHECKING, Optional, Protocol
 
 import httpx
 
+from app.core.settings import (
+    DEFAULT_LLM_MODEL,
+    DEFAULT_OLLAMA_BASE_URL,
+    DEFAULT_OLLAMA_NUM_CTX,
+)
 from app.guardrails.output_guard import FORBIDDEN_SLOT_REQUEST
 from app.schemas.call_state import normalize_slot_key
 from app.schemas.intent import (
@@ -34,10 +39,6 @@ from app.schemas.intent import (
 
 if TYPE_CHECKING:
     from app.core.settings import Settings
-
-DEFAULT_LLM_MODEL = "qwen3.5:9b-q4_K_M"
-DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
-DEFAULT_NUM_CTX = 4096
 
 LOCAL_REGION_REQUIRED_RE = re.compile(r"(?:지자체|우리\s*동네|시청|구청|군청|도청|지역별)")
 
@@ -192,7 +193,7 @@ class IntentService:
         raw_url = base_url or (settings.ollama_base_url if settings else DEFAULT_OLLAMA_BASE_URL)
         self.base_url = raw_url.rstrip("/")
         # app/core/models.py의 make_model()과 num_ctx를 통일해 Ollama KV-Cache 재로딩 지연을 방지
-        self.num_ctx = num_ctx or (settings.ollama_num_ctx if settings else DEFAULT_NUM_CTX)
+        self.num_ctx = num_ctx or (settings.ollama_num_ctx if settings else DEFAULT_OLLAMA_NUM_CTX)
         self.timeout_sec = timeout_sec or (settings.llm_timeout_seconds if settings else 30.0)
         self.policy = policy or load_intent_policy()
         self.fast_classifier = fast_classifier
