@@ -209,7 +209,7 @@ class IntentAnalysisResult(BaseModel):
     latency_ms: float = 0.0
 
 
-# 분기 처리기(app/services/router.py)가 반환하는 다음 행동 결정
+# 상담 파이프라인 분기 처리기(app/services/pipeline_router.py)가 반환하는 다음 행동 결정
 class RouteDecision(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

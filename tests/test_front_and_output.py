@@ -40,7 +40,7 @@ from app.schemas.intent import (
     merge_slots,
 )
 from app.services.intent_service import IntentService, build_standalone_query
-from app.services.router import decide_route, finalize_assistant_output, process_user_turn
+from app.services.pipeline_router import decide_route, finalize_assistant_output, process_user_turn
 
 
 # 오프라인 단위 테스트용 결정적 P4 발화 분석 스텁 (Ollama 미호출)

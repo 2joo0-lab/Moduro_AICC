@@ -33,7 +33,7 @@ from app.services.chat import sse_event
 from app.services.errors import llm_error, safe_diagnostic
 from app.services.intent_service import IntentService
 from app.services.metrics import Meter
-from app.services.router import aprocess_user_turn, finalize_assistant_output
+from app.services.pipeline_router import aprocess_user_turn, finalize_assistant_output
 
 if TYPE_CHECKING:
     from langchain_ollama import ChatOllama
