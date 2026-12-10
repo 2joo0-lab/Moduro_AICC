@@ -15,6 +15,9 @@ class Settings:
     database_url: str = field(repr=False)
     llm_model: str
     ollama_base_url: str = field(default="http://127.0.0.1:11434", repr=False)
+    ollama_num_ctx: int = 4096
+    enable_fast_classifier: bool = False
+    max_conversation_messages: int = 200
     max_tool_calls: int = 4
     max_model_calls: int = 14
     llm_timeout_seconds: float = 30
@@ -30,7 +33,10 @@ class Settings:
                 raise ValueError()
         except Exception:
             raise ServiceError('DB_UNAVAILABLE') from None
-        if (not 1 <= self.max_tool_calls <= 12 or not 2 <= self.max_model_calls <= 40
+        if (not 512 <= self.ollama_num_ctx <= 131072
+            or not 10 <= self.max_conversation_messages <= 2000
+            or not 1 <= self.max_tool_calls <= 12
+            or not 2 <= self.max_model_calls <= 40
             or not 1 <= self.llm_timeout_seconds <= 120
             or not 1000 <= self.db_timeout_ms <= 60000):
             raise ServiceError('CONFIG_INVALID')
@@ -46,6 +52,9 @@ def load_settings() -> Settings:
             database_url=os.getenv('DATABASE_URL', ''),
             llm_model=os.getenv('LLM_MODEL', '').strip(),
             ollama_base_url=os.getenv('OLLAMA_BASE_URL', 'http://127.0.0.1:11434').strip(),
+            ollama_num_ctx=int(os.getenv('OLLAMA_NUM_CTX', '4096')),
+            enable_fast_classifier=os.getenv('ENABLE_FAST_CLASSIFIER', 'false').strip().lower() == 'true',
+            max_conversation_messages=int(os.getenv('MAX_CONVERSATION_MESSAGES', '200')),
             max_tool_calls=int(os.getenv('MAX_TOOL_CALLS', '4')),
             max_model_calls=int(os.getenv('MAX_MODEL_CALLS', '14')),
             llm_timeout_seconds=float(os.getenv('LLM_TIMEOUT_SECONDS', '30')),
