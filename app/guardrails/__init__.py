@@ -26,7 +26,6 @@ from app.guardrails.input_guard import (
 )
 from app.guardrails.model_guard import (
     DEFAULT_MAX_CONVERSATION_MESSAGES,
-    MAX_CONVERSATION_MESSAGES,
     make_model_input_guardrail,
     model_input_guardrail,
 )
@@ -54,7 +53,6 @@ __all__ = [
     "HAN_CHARACTER",
     "ELIGIBILITY_DISCLAIMER",
     "DEFAULT_MAX_CONVERSATION_MESSAGES",
-    "MAX_CONVERSATION_MESSAGES",
     "DEFAULT_MIDDLEWARES",
     "make_default_middlewares",
     "make_model_input_guardrail",
