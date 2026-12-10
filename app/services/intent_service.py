@@ -10,7 +10,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import time
 from typing import TYPE_CHECKING, Optional, Protocol
@@ -36,7 +35,9 @@ from app.schemas.intent import (
 if TYPE_CHECKING:
     from app.core.settings import Settings
 
-DEFAULT_NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX", "4096"))
+DEFAULT_LLM_MODEL = "qwen3.5:9b-q4_K_M"
+DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
+DEFAULT_NUM_CTX = 4096
 
 LOCAL_REGION_REQUIRED_RE = re.compile(r"(?:지자체|우리\s*동네|시청|구청|군청|도청|지역별)")
 
@@ -187,17 +188,15 @@ class IntentService:
         fast_classifier: Optional[FastClassifierProtocol] = None,
         timeout_sec: Optional[float] = None,
     ) -> None:
-        self.model = model or (settings.llm_model if settings else os.getenv("LLM_MODEL", "qwen3.5:9b-q4_K_M"))
-        raw_url = base_url or (
-            settings.ollama_base_url if settings else os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
-        )
+        self.model = model or (settings.llm_model if settings else DEFAULT_LLM_MODEL)
+        raw_url = base_url or (settings.ollama_base_url if settings else DEFAULT_OLLAMA_BASE_URL)
         self.base_url = raw_url.rstrip("/")
         # app/core/models.py의 make_model()과 num_ctx를 통일해 Ollama KV-Cache 재로딩 지연을 방지
-        self.num_ctx = num_ctx or DEFAULT_NUM_CTX
+        self.num_ctx = num_ctx or (settings.ollama_num_ctx if settings else DEFAULT_NUM_CTX)
         self.timeout_sec = timeout_sec or (settings.llm_timeout_seconds if settings else 30.0)
         self.policy = policy or load_intent_policy()
         self.fast_classifier = fast_classifier
-        self.enable_fast_classifier = os.getenv("ENABLE_FAST_CLASSIFIER", "false").lower() == "true"
+        self.enable_fast_classifier = bool(settings.enable_fast_classifier) if settings else False
         self.system_prompt = build_unified_system_prompt(self.policy)
         self.json_schema = UnifiedLLMOutput.model_json_schema()
 
