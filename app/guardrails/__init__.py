@@ -24,7 +24,12 @@ from app.guardrails.input_guard import (
     normalize_and_mask,
     normalize_and_mask_with_meta,
 )
-from app.guardrails.model_guard import MAX_CONVERSATION_MESSAGES, model_input_guardrail
+from app.guardrails.model_guard import (
+    DEFAULT_MAX_CONVERSATION_MESSAGES,
+    MAX_CONVERSATION_MESSAGES,
+    make_model_input_guardrail,
+    model_input_guardrail,
+)
 from app.guardrails.output_guard import (
     ELIGIBILITY_DISCLAIMER,
     HAN_CHARACTER,
@@ -34,16 +39,25 @@ from app.guardrails.output_guard import (
     validate_and_sanitize_output,
 )
 
+
+# Settings 기반 입·모델·출력 가드레일 미들웨어 묶음 생성
+def make_default_middlewares(max_conversation_messages: int = DEFAULT_MAX_CONVERSATION_MESSAGES) -> list:
+    return [content_guardrail, make_model_input_guardrail(max_conversation_messages), output_guardrail]
+
+
 # 에이전트에 기본 등록하는 입·모델·출력 가드레일 미들웨어 묶음
-DEFAULT_MIDDLEWARES = [content_guardrail, model_input_guardrail, output_guardrail]
+DEFAULT_MIDDLEWARES = make_default_middlewares()
 
 __all__ = [
     "GuardrailError",
     "SafetyAssessment",
     "HAN_CHARACTER",
     "ELIGIBILITY_DISCLAIMER",
+    "DEFAULT_MAX_CONVERSATION_MESSAGES",
     "MAX_CONVERSATION_MESSAGES",
     "DEFAULT_MIDDLEWARES",
+    "make_default_middlewares",
+    "make_model_input_guardrail",
     "OutputCheckResult",
     "SAFETY_CHECK_MSG",
     "mask_pii",

@@ -20,9 +20,9 @@ from langchain.messages import AIMessageChunk
 
 from app.core.models import make_model
 from app.guardrails import (
-    DEFAULT_MIDDLEWARES,
     GuardrailError,
     check_stream_chunk,
+    make_default_middlewares,
     mask_personal_financials,
 )
 from app.policies.prompts import WELFARE_SYSTEM_PROMPT
@@ -176,7 +176,7 @@ class AgentService:
                 model=self.model_factory(),
                 tools=tools,
                 system_prompt=effective_system_prompt,
-                middleware=DEFAULT_MIDDLEWARES,
+                middleware=make_default_middlewares(self.settings.max_conversation_messages),
             )
 
             safe_history = [

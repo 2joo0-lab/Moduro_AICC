@@ -12,20 +12,28 @@ from langgraph.runtime import Runtime
 
 from app.guardrails.input_guard import INDIRECT_INJECTION_LINE, GuardrailError, mask_pii
 
-MAX_CONVERSATION_MESSAGES = 200
+DEFAULT_MAX_CONVERSATION_MESSAGES = 200
+MAX_CONVERSATION_MESSAGES = DEFAULT_MAX_CONVERSATION_MESSAGES
 
 
-# 매 LLM 호출 직전 도구 결과(RAG 문서 등)의 간접 인젝션 제거 및 PII 마스킹
-@before_model
-def model_input_guardrail(state: AgentState, runtime: Runtime) -> dict | None:
-    messages = state["messages"]
-    if len(messages) > MAX_CONVERSATION_MESSAGES:
-        raise GuardrailError("대화가 너무 길어졌습니다. 새 대화를 열어 다시 질문해 주세요.")
+# Settings의 max_conversation_messages를 주입받아 @before_model 가드레일 생성
+def make_model_input_guardrail(max_messages: int = DEFAULT_MAX_CONVERSATION_MESSAGES):
+    @before_model
+    def _guardrail(state: AgentState, runtime: Runtime) -> dict | None:
+        messages = state["messages"]
+        if len(messages) > max_messages:
+            raise GuardrailError("대화가 너무 길어졌습니다. 새 대화를 열어 다시 질문해 주세요.")
 
-    replacements = []
-    for message in messages:
-        if isinstance(message, ToolMessage) and isinstance(message.content, str):
-            sanitized = mask_pii(INDIRECT_INJECTION_LINE.sub("", message.content))
-            if sanitized != message.content:
-                replacements.append(message.model_copy(update={"content": sanitized}))
-    return {"messages": replacements} if replacements else None
+        replacements = []
+        for message in messages:
+            if isinstance(message, ToolMessage) and isinstance(message.content, str):
+                sanitized = mask_pii(INDIRECT_INJECTION_LINE.sub("", message.content))
+                if sanitized != message.content:
+                    replacements.append(message.model_copy(update={"content": sanitized}))
+        return {"messages": replacements} if replacements else None
+
+    return _guardrail
+
+
+# 기본 한도(200)를 사용하는 모델 입력 가드레일
+model_input_guardrail = make_model_input_guardrail()
