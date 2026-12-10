@@ -87,8 +87,6 @@ class WelfareRepository:
         theme_kw: str,
         limit: int = 3,
     ) -> list[dict[str, Any]]:
-        c_list = CentralWelfareList
-        c_dtl = CentralWelfareDetail
         t0 = f"%{tokens[0]}%" if len(tokens) > 0 else ""
         t1 = f"%{tokens[1]}%" if len(tokens) > 1 else ""
         life_pat = f"%{life_kw}%" if life_kw else ""
@@ -98,43 +96,43 @@ class WelfareRepository:
         score_terms = []
         where_terms = []
         if t0:
-            score_terms.append(case((c_list.serv_nm.ilike(t0), 60), else_=0))
-            score_terms.append(case((func.coalesce(c_list.serv_dgst, "").ilike(t0), 20), else_=0))
-            where_terms.append(c_list.serv_nm.ilike(t0))
-            where_terms.append(func.coalesce(c_list.serv_dgst, "").ilike(t0))
+            score_terms.append(case((CentralWelfareList.serv_nm.ilike(t0), 60), else_=0))
+            score_terms.append(case((func.coalesce(CentralWelfareList.serv_dgst, "").ilike(t0), 20), else_=0))
+            where_terms.append(CentralWelfareList.serv_nm.ilike(t0))
+            where_terms.append(func.coalesce(CentralWelfareList.serv_dgst, "").ilike(t0))
         if t1:
-            score_terms.append(case((c_list.serv_nm.ilike(t1), 40), else_=0))
-            where_terms.append(c_list.serv_nm.ilike(t1))
-            where_terms.append(func.coalesce(c_list.serv_dgst, "").ilike(t1))
+            score_terms.append(case((CentralWelfareList.serv_nm.ilike(t1), 40), else_=0))
+            where_terms.append(CentralWelfareList.serv_nm.ilike(t1))
+            where_terms.append(func.coalesce(CentralWelfareList.serv_dgst, "").ilike(t1))
         if life_pat:
-            score_terms.append(case((func.coalesce(c_list.life_array, "").ilike(life_pat), 15), else_=0))
-            where_terms.append(func.coalesce(c_list.life_array, "").ilike(life_pat))
+            score_terms.append(case((func.coalesce(CentralWelfareList.life_array, "").ilike(life_pat), 15), else_=0))
+            where_terms.append(func.coalesce(CentralWelfareList.life_array, "").ilike(life_pat))
         if hh_pat:
-            score_terms.append(case((func.coalesce(c_list.trgter_indvdl_array, "").ilike(hh_pat), 12), else_=0))
+            score_terms.append(case((func.coalesce(CentralWelfareList.trgter_indvdl_array, "").ilike(hh_pat), 12), else_=0))
         if theme_pat:
-            score_terms.append(case((func.coalesce(c_list.intrs_thema_array, "").ilike(theme_pat), 15), else_=0))
-            where_terms.append(func.coalesce(c_list.intrs_thema_array, "").ilike(theme_pat))
+            score_terms.append(case((func.coalesce(CentralWelfareList.intrs_thema_array, "").ilike(theme_pat), 15), else_=0))
+            where_terms.append(func.coalesce(CentralWelfareList.intrs_thema_array, "").ilike(theme_pat))
 
         if not where_terms:
             return []
 
         score_expr = sum(score_terms) if score_terms else cast(0, Integer)
-        inq_order = cast(func.coalesce(func.nullif(c_list.inq_num, ""), "0"), Integer)
+        inq_order = cast(func.coalesce(func.nullif(CentralWelfareList.inq_num, ""), "0"), Integer)
 
         query = (
             select(
-                c_list.serv_id,
-                c_list.serv_nm,
-                c_list.jur_mnof_nm,
-                func.coalesce(c_dtl.rprs_ctadr, c_list.rprs_ctadr).label("contact"),
-                func.coalesce(c_dtl.wlfare_info_outl_cn, c_list.serv_dgst).label("summary"),
-                c_dtl.tgtr_dtl_cn.label("target_detail"),
-                c_dtl.slct_crit_cn.label("criteria"),
-                c_dtl.alw_serv_cn.label("benefit"),
-                c_dtl.detail.label("extra_detail"),
+                CentralWelfareList.serv_id,
+                CentralWelfareList.serv_nm,
+                CentralWelfareList.jur_mnof_nm,
+                func.coalesce(CentralWelfareDetail.rprs_ctadr, CentralWelfareList.rprs_ctadr).label("contact"),
+                func.coalesce(CentralWelfareDetail.wlfare_info_outl_cn, CentralWelfareList.serv_dgst).label("summary"),
+                CentralWelfareDetail.tgtr_dtl_cn.label("target_detail"),
+                CentralWelfareDetail.slct_crit_cn.label("criteria"),
+                CentralWelfareDetail.alw_serv_cn.label("benefit"),
+                CentralWelfareDetail.detail.label("extra_detail"),
                 score_expr.label("score"),
             )
-            .outerjoin(c_dtl, c_list.serv_id == c_dtl.serv_id)
+            .outerjoin(CentralWelfareDetail, CentralWelfareList.serv_id == CentralWelfareDetail.serv_id)
             .where(or_(*where_terms))
             .order_by(score_expr.desc(), inq_order.desc())
             .limit(limit)
@@ -159,8 +157,6 @@ class WelfareRepository:
         theme_kw: str,
         limit: int = 3,
     ) -> list[dict[str, Any]]:
-        r_list = RegionalWelfareList
-        r_dtl = RegionalWelfareDetail
         t0 = f"%{tokens[0]}%" if len(tokens) > 0 else ""
         t1 = f"%{tokens[1]}%" if len(tokens) > 1 else ""
         life_pat = f"%{life_kw}%" if life_kw else ""
@@ -170,57 +166,57 @@ class WelfareRepository:
         score_terms = []
         where_terms = []
         if sgg:
-            score_terms.append(case((r_list.sgg_nm == sgg, 25), else_=0))
+            score_terms.append(case((RegionalWelfareList.sgg_nm == sgg, 25), else_=0))
         if t0:
-            score_terms.append(case((r_list.serv_nm.ilike(t0), 60), else_=0))
-            score_terms.append(case((func.coalesce(r_list.serv_dgst, "").ilike(t0), 20), else_=0))
-            where_terms.append(r_list.serv_nm.ilike(t0))
-            where_terms.append(func.coalesce(r_list.serv_dgst, "").ilike(t0))
+            score_terms.append(case((RegionalWelfareList.serv_nm.ilike(t0), 60), else_=0))
+            score_terms.append(case((func.coalesce(RegionalWelfareList.serv_dgst, "").ilike(t0), 20), else_=0))
+            where_terms.append(RegionalWelfareList.serv_nm.ilike(t0))
+            where_terms.append(func.coalesce(RegionalWelfareList.serv_dgst, "").ilike(t0))
         if t1:
-            score_terms.append(case((r_list.serv_nm.ilike(t1), 40), else_=0))
-            where_terms.append(r_list.serv_nm.ilike(t1))
-            where_terms.append(func.coalesce(r_list.serv_dgst, "").ilike(t1))
+            score_terms.append(case((RegionalWelfareList.serv_nm.ilike(t1), 40), else_=0))
+            where_terms.append(RegionalWelfareList.serv_nm.ilike(t1))
+            where_terms.append(func.coalesce(RegionalWelfareList.serv_dgst, "").ilike(t1))
         if life_pat:
-            score_terms.append(case((func.coalesce(r_list.life_nm_array, "").ilike(life_pat), 15), else_=0))
-            where_terms.append(func.coalesce(r_list.life_nm_array, "").ilike(life_pat))
+            score_terms.append(case((func.coalesce(RegionalWelfareList.life_nm_array, "").ilike(life_pat), 15), else_=0))
+            where_terms.append(func.coalesce(RegionalWelfareList.life_nm_array, "").ilike(life_pat))
         if hh_pat:
-            score_terms.append(case((func.coalesce(r_list.trgter_indvdl_nm_array, "").ilike(hh_pat), 12), else_=0))
+            score_terms.append(case((func.coalesce(RegionalWelfareList.trgter_indvdl_nm_array, "").ilike(hh_pat), 12), else_=0))
         if theme_pat:
-            score_terms.append(case((func.coalesce(r_list.intrs_thema_nm_array, "").ilike(theme_pat), 15), else_=0))
-            where_terms.append(func.coalesce(r_list.intrs_thema_nm_array, "").ilike(theme_pat))
+            score_terms.append(case((func.coalesce(RegionalWelfareList.intrs_thema_nm_array, "").ilike(theme_pat), 15), else_=0))
+            where_terms.append(func.coalesce(RegionalWelfareList.intrs_thema_nm_array, "").ilike(theme_pat))
 
         if not where_terms:
             return []
 
         score_expr = sum(score_terms) if score_terms else cast(0, Integer)
-        inq_order = cast(func.coalesce(func.nullif(r_list.inq_num, ""), "0"), Integer)
+        inq_order = cast(func.coalesce(func.nullif(RegionalWelfareList.inq_num, ""), "0"), Integer)
 
         filters = [or_(*where_terms)]
         if sido:
-            filters.append(r_list.ctpv_nm == sido)
+            filters.append(RegionalWelfareList.ctpv_nm == sido)
         if sgg:
-            filters.append(or_(r_list.sgg_nm == sgg, r_list.sgg_nm.is_(None), r_list.sgg_nm == ""))
+            filters.append(or_(RegionalWelfareList.sgg_nm == sgg, RegionalWelfareList.sgg_nm.is_(None), RegionalWelfareList.sgg_nm == ""))
         elif allowed_sggs:
-            filters.append(or_(r_list.sgg_nm.in_(allowed_sggs), r_list.sgg_nm.is_(None), r_list.sgg_nm == ""))
+            filters.append(or_(RegionalWelfareList.sgg_nm.in_(allowed_sggs), RegionalWelfareList.sgg_nm.is_(None), RegionalWelfareList.sgg_nm == ""))
         elif excluded_sggs:
-            filters.append(or_(r_list.sgg_nm.notin_(excluded_sggs), r_list.sgg_nm.is_(None), r_list.sgg_nm == ""))
+            filters.append(or_(RegionalWelfareList.sgg_nm.notin_(excluded_sggs), RegionalWelfareList.sgg_nm.is_(None), RegionalWelfareList.sgg_nm == ""))
 
         query = (
             select(
-                r_list.serv_id,
-                r_list.serv_nm,
-                r_list.ctpv_nm,
-                r_list.sgg_nm,
-                r_list.biz_chr_dept_nm,
-                r_list.serv_dgst.label("summary"),
-                r_dtl.sprt_trgt_cn.label("target_detail"),
-                r_dtl.slct_crit_cn.label("criteria"),
-                r_dtl.alw_serv_cn.label("benefit"),
-                func.coalesce(r_dtl.aply_mtd_cn, r_list.aply_mtd_nm).label("apply_guide"),
-                r_dtl.detail.label("extra_detail"),
+                RegionalWelfareList.serv_id,
+                RegionalWelfareList.serv_nm,
+                RegionalWelfareList.ctpv_nm,
+                RegionalWelfareList.sgg_nm,
+                RegionalWelfareList.biz_chr_dept_nm,
+                RegionalWelfareList.serv_dgst.label("summary"),
+                RegionalWelfareDetail.sprt_trgt_cn.label("target_detail"),
+                RegionalWelfareDetail.slct_crit_cn.label("criteria"),
+                RegionalWelfareDetail.alw_serv_cn.label("benefit"),
+                func.coalesce(RegionalWelfareDetail.aply_mtd_cn, RegionalWelfareList.aply_mtd_nm).label("apply_guide"),
+                RegionalWelfareDetail.detail.label("extra_detail"),
                 score_expr.label("score"),
             )
-            .outerjoin(r_dtl, r_list.serv_id == r_dtl.serv_id)
+            .outerjoin(RegionalWelfareDetail, RegionalWelfareList.serv_id == RegionalWelfareDetail.serv_id)
             .where(*filters)
             .order_by(score_expr.desc(), inq_order.desc())
             .limit(limit)
