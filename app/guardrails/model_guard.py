@@ -10,9 +10,9 @@ from langchain.agents.middleware import AgentState, before_model
 from langchain.messages import ToolMessage
 from langgraph.runtime import Runtime
 
+from app.core.settings import DEFAULT_MAX_CONVERSATION_MESSAGES
 from app.guardrails.input_guard import INDIRECT_INJECTION_LINE, GuardrailError, mask_pii
 
-DEFAULT_MAX_CONVERSATION_MESSAGES = 200
 MAX_CONVERSATION_MESSAGES = DEFAULT_MAX_CONVERSATION_MESSAGES
 
 
