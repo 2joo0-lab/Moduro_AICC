@@ -8,12 +8,15 @@ from app.db.connection import Database
 from app.db.repository import Repository
 from app.core.models import make_model
 from app.core.preflight import HealthStatus, preflight
+from app.repositories.welfares import WelfareRepository
+from app.services.intent_service import IntentService
 from app.services.sessions import SessionService, WriteScope as SessionWriteScope
 from app.services.conversations import ConversationService, WriteScope as ConversationWriteScope
 from app.repositories.sessions import SessionRepository
 from app.repositories.conversations import ConversationRepository
 from app.repositories.messages import MessageRepository
 from app.services.messages import MessageService
+from app.services.welfares import WelfareService
 
 # FastAPI가 첫 요청에서 런타임을 생성하고 프로세스 안에서 재사용한다.
 class Runtime:
@@ -24,6 +27,7 @@ class Runtime:
         model_factory: Callable[[], ChatOllama] | None = None,
         *,
         rag_service: object | None = None,
+        intent_service: IntentService | None = None,
     ) -> None:
         self.settings = settings or load_settings()
         self.db: Database | None = None
@@ -34,8 +38,19 @@ class Runtime:
         self.model_factory: Callable[[], ChatOllama] = model_factory or (
             lambda: make_model(self.settings)
         )
+        self.intent_service = intent_service or IntentService(self.settings)
+        self.welfares = (
+            None
+            if self.db is None
+            else WelfareService(WelfareRepository(self.db), self.settings)
+        )
+
         self.agent = AgentService(
-            self.settings, self.repo, rag_service, self.model_factory
+            self.settings,
+            self.repo,
+            rag_service or self.welfares,
+            self.model_factory,
+            intent_service=self.intent_service,
         )
         self.sessions = None if self.db is None else SessionService(
             SessionRepository(self.db, SessionWriteScope.load(ROOT / 'outputs' / 'write_scope.txt')),

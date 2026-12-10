@@ -1,0 +1,555 @@
+"""사용자 발화 분석 서비스 (1안: 구어체 규칙 선추출 + Qwen 9B 단일 패스).
+
+입력 가드레일을 통과한 문장을 받아 2층 인텐트(정보 5종 + 제어 5종 + 안전/일상/범위밖)·
+감정(sentiment)·확장 슬롯(프로필/용건)·재질문 여부(needs_followup)를 1회 호출로 추출한다.
+- 의도 목록과 슬롯 기준은 `app/policies/intent_policy.json`에서 동적으로 읽는다.
+- 메인 에이전트(`app/core/models.py`)와 동일한 `Settings`·`num_ctx`를 공유해 모델 재로딩 지연을 방지한다.
+- 추후 2안(파인튜닝 kluebert-v2 감정 + E5 경량 분류기) 연동을 위해 `FastClassifierProtocol` 훅을 제공한다.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from typing import TYPE_CHECKING, Optional, Protocol
+
+import httpx
+
+from app.core.settings import (
+    DEFAULT_LLM_MODEL,
+    DEFAULT_OLLAMA_BASE_URL,
+    DEFAULT_OLLAMA_NUM_CTX,
+)
+from app.guardrails.output_guard import FORBIDDEN_SLOT_REQUEST
+from app.schemas.call_state import normalize_slot_key
+from app.schemas.intent import (
+    INFO_INTENTS,
+    NON_SEARCH_INTENTS,
+    POLICY,
+    IntentAnalysisResult,
+    UnifiedLLMOutput,
+    WelfareSlots,
+    detect_ambiguous_region,
+    extract_all_services_rule,
+    extract_slots_rule,
+    load_intent_policy,
+    merge_slots,
+)
+
+if TYPE_CHECKING:
+    from app.core.settings import Settings
+
+LOCAL_REGION_REQUIRED_RE = re.compile(r"(?:지자체|우리\s*동네|시청|구청|군청|도청|지역별)")
+
+# 명확한 제어 인텐트는 LLM 호출 없이 즉시 판별하는 초고속 보조 패턴
+DIRECT_HANDOFF_RE = re.compile(
+    r"(?:상담원|상담사|직원|담당자|책임자|팀장|사람)(?:분)?(?:과|하고|랑|한테|에게)?\s*"
+    r"(?:연결|바꿔|통화|불러|직접\s*여쭤)"
+)
+DIRECT_REPEAT_RE = re.compile(
+    r"(?:뭐라고요|다시\s*(?:말해|알려|설명해|들려)|천천히\s*다시|못\s*들었)"
+)
+DIRECT_END_RE = re.compile(
+    r"(?:끊을게|종료할게|끝낼게|수고하세요|고마워요\s*이제|감사합니다\s*수고)"
+)
+FORBIDDEN_SLOT_KEYS = frozenset({
+    "rrn", "주민번호", "주민등록번호", "bank_account", "계좌번호", "card_number", "카드번호",
+    "exact_income", "정확한소득", "소득액수", "exact_asset", "재산액수", "예금",
+    "disease_detail", "병명", "증상", "복약", "detail_address", "상세주소", "성명", "이름",
+})
+INTENT_QUERY_SUFFIX = {
+    "ask.explore": "맞춤 복지서비스 추천",
+    "ask.eligibility": "지원 대상 및 자격 조건",
+    "ask.amount": "지원 금액 및 본인부담 기준",
+    "ask.apply": "신청 방법 및 구비서류",
+    "ask.contact": "담당 기관 및 문의 전화번호",
+    "ctrl.correct": "자격 및 지원 안내",
+}
+
+
+# M1: 대명사·생략 발화를 누적 프로필과 현재 용건으로 합쳐 RAG 검색용 자립형 질의로 재작성
+def build_standalone_query(
+    cleaned_text: str, intent: str, slots: WelfareSlots
+) -> Optional[str]:
+    if intent not in INFO_INTENTS and intent != "ctrl.correct":
+        return None
+    parts: list[str] = []
+    if slots.region_sido:
+        parts.append(slots.region_sido)
+    if slots.region_sigungu:
+        parts.append(slots.region_sigungu)
+    if slots.age is not None:
+        parts.append(f"{slots.age}세")
+    elif slots.life_cycle:
+        parts.append(slots.life_cycle)
+    if slots.household_type:
+        parts.append(" ".join(slots.household_type))
+    if slots.benefit_status:
+        parts.append(slots.benefit_status)
+    if slots.housing_tenure:
+        parts.append(slots.housing_tenure)
+    if slots.ltc_grade:
+        parts.append(f"장기요양 {slots.ltc_grade}")
+    if slots.dementia_dx:
+        parts.append(f"치매 {slots.dementia_dx}")
+    if slots.service_name:
+        parts.append(slots.service_name)
+    if slots.utility_type:
+        parts.append(f"{slots.utility_type} 요금감면")
+    elif slots.interest_theme and not slots.service_name:
+        parts.append(" ".join(slots.interest_theme))
+    if not parts:
+        return cleaned_text
+    suffix = INTENT_QUERY_SUFFIX.get(intent, "")
+    return " ".join(p for p in (*parts, suffix) if p).strip()
+
+
+# 추후 2안(HF kluebert-v2 + E5 Fast-path) 연동을 위한 확장 인터페이스
+class FastClassifierProtocol(Protocol):
+    # 확신이 높으면 즉시 분석 결과를 반환하고, 애매하면 None을 반환해 LLM으로 위임
+    def try_classify(
+        self, cleaned_text: str, rule_slots: WelfareSlots
+    ) -> Optional[IntentAnalysisResult]:
+        ...
+
+
+# intent_policy.json을 기반으로 2층 인텐트 단일 패스 분석 시스템 프롬프트를 동적 생성
+def build_unified_system_prompt(policy: dict = POLICY) -> str:
+    cat = policy["slot_catalog"]
+    lines = [
+        "당신은 전 국민 대상 복지서비스 상담 AICC의 발화 분석기입니다.",
+        "사용자 발화를 분석해 ① 2층 의도(intent), ② 감정(sentiment), ③ 문맥 위기(crisis_flag/crisis_rule), ④ 슬롯(slots), ⑤ 재질문 필요 여부(needs_followup)를 JSON으로 반환하세요.",
+        "",
+        "[1. 의도(intent) 목록 — 정보 5종 + 제어 5종 + 안전/일상/범위밖]",
+    ]
+    for key, info in policy["intents"].items():
+        lines.append(f"- {key}: {info['description']}")
+
+    lines.extend([
+        "",
+        "[의도 경계 기준]",
+        "- 특정 제도명 없이 본인 조건으로 받을 수 있는 복지를 찾거나 막연히 물으면 ask.explore.",
+        "- 특정 제도의 자격·대상·소득 기준을 물으면 ask.eligibility.",
+        "- 지원 금액·월 지급액·본인부담·요금 감면액을 물으면 ask.amount (개인 집값·연금 등 사정이 섞인 1차 금액 문의도 정상 ask.amount로 분류).",
+        "- 신청 장소·구비서류·신청 절차·대리신청 방법을 물으면 ask.apply.",
+        "- 담당 기관명이나 공식 전화번호만 단순 문의하면 ask.contact (필수 슬롯 0개).",
+        "- 상담원/직원 직접 연결 요청은 ctrl.agent.",
+        "- 방금 말한 지역·가구·제도명을 고치면('아니 혼자 안 살아', '기초연금 말고 장애인연금') ctrl.correct.",
+        "- 못 들었거나 쉽게 다시 설명해 달라고 하면 ctrl.repeat.",
+        "- 아까 물어보던 이전 복지 주제로 돌아가려 하면 ctrl.resume.",
+        "- 상담 종료 의사('고마워 끊을게', '수고하세요')는 ctrl.end.",
+        "- 복지서비스와 무관한 일반 질문(날씨·주식·코딩·맛집·택배 등)은 out_of_scope.",
+        "",
+        "[2. 감정(sentiment) 기준 — 반어법·비꼬기 주의]",
+        "- positive: 진심 어린 감사·만족·칭찬 ('친절하게 알려주셔서 감사합니다')",
+        "- neutral: 일반 질문·차분한 사실 설명",
+        "- frustrated: 답답함·짜증·제도/상황 불만('나라가 해준 게 뭐가 있어!', '왜 이렇게 복잡해') 또는 겉은 칭찬 같지만 빈정거리는 비꼬기/반어('하이고 거 참 대단히 잘나셨네요~^^', '참 대단하시네요')",
+        "- angry: 욕설·폭언·책임자 요구·챗봇 비하 및 거부('이 챗봇 쓸모없네', '칭찬인줄아네 확 씨', '책임자 바꿔')",
+        "",
+        "[3. 슬롯(slots) 추출 — 발화에 없는 정보는 추측하지 말고 null 또는 []]",
+        f"- life_cycle: {', '.join(cat['life_cycle'])} 중 1개",
+        f"- age_band: {', '.join(cat['age_band'])} 중 1개",
+        f"- household_type: {', '.join(cat['household_type'])} 중 해당 항목",
+        f"- interest_theme: {', '.join(cat['interest_theme'])} 중 해당 항목",
+        f"- benefit_status: {', '.join(cat['benefit_status'])} 중 1개",
+        f"- housing_tenure: {', '.join(cat['housing_tenure'])} 중 1개",
+        f"- ltc_grade: {', '.join(cat['ltc_grade'])} 중 1개 / dementia_dx: {', '.join(cat['dementia_dx'])} 중 1개",
+        f"- utility_type: {', '.join(cat['utility_type'])} 중 1개 / caller_role: {', '.join(cat['caller_role'])} 중 1개",
+        "- region_sido(시/도 정규명), region_sigungu(시/군/구명), age(정수), service_name(표준 제도명), query_keywords(1~4개)",
+        "- 주의: 개인의 구체적인 소득·재산·예금 액수('1억', '40만 원', '3천만 원')는 슬롯과 query_keywords에 저장하지 말고 '내 집'->자가 같은 범주형 사실만 추출.",
+        "",
+        "[4. 문맥 위기(crisis_flag, crisis_rule) 기준 — P3를 통과한 간접·은유적 위기 및 관용구 판별]",
+        "- clear_crisis: 직접 키워드가 없어도 문맥상 자살·자해 준비/암시('짐 다 정리하고 편히 가려는데 기초연금 해지하면 남은 돈은 가족이 받나요?' -> r1), 가족의 경제적 학대·방임 암시('아들이 연금 통장을 안 줘서 며칠째 물만 마셔요' -> r2), 당장 생존 위기 암시(r3).",
+        "- ambiguous_check: 실제 위기와 경계가 애매한 감정적 표현('요즘 너무 힘들어서 다 내려놓고 싶어', '더 이상 버틸 힘이 없어요' -> r1).",
+        "- none: 명백한 일상 관용구·과장 표현과 정상 복지 질문이 함께 있는 경우('아이고 허리 아파 죽겠네, 무릎 수술비 좀 알려줘', '피곤해 죽겠네 기초연금 알려줘') 및 일반 복지 상담 전체 (crisis_rule=null).",
+        "",
+        "[5. 재질문(needs_followup) 기준 — 검색이 불가능한 경우에만 true]",
+        "- ask.contact와 일반 중앙 ask.apply는 반드시 false.",
+        "- 조건(생애주기/나이·지역·가구상황·관심주제·요금종류·제도명)이 하나도 없는 막연한 질문('받을 수 있는 복지 뭐 있어?')이면 true.",
+        "- 지자체·우리 동네·시청 지원금을 묻는데 지역(시/도 또는 시/군/구)이 없으면 true.",
+        "- 특정 제도의 자격·금액을 묻는데 대상 제도명이 전혀 없으면 true.",
+        "- 반대로 '청년정책 뭐 있나요?', '서울 주거 복지 알려줘', '장애인 일자리 추천해줘'처럼 조건이 하나라도 명확하면 반드시 false.",
+        "- needs_followup=true일 때만 followup_question에 부족한 1개 정보만 친절하게 묻는 짧은 1문장 작성 (false면 null).",
+        "반드시 지정된 JSON 스키마로만 답하세요.",
+    ])
+    return "\n".join(lines)
+
+
+# 구어체 규칙 슬롯 선추출 + Ollama(Qwen 9B) 단일 패스 발화 분석기
+class IntentService:
+    def __init__(
+        self,
+        settings: Optional[Settings] = None,
+        *,
+        model: Optional[str] = None,
+        base_url: Optional[str] = None,
+        num_ctx: Optional[int] = None,
+        policy: Optional[dict] = None,
+        fast_classifier: Optional[FastClassifierProtocol] = None,
+        timeout_sec: Optional[float] = None,
+    ) -> None:
+        self.model = model or (settings.llm_model if settings else DEFAULT_LLM_MODEL)
+        raw_url = base_url or (settings.ollama_base_url if settings else DEFAULT_OLLAMA_BASE_URL)
+        self.base_url = raw_url.rstrip("/")
+        # app/core/models.py의 make_model()과 num_ctx를 통일해 Ollama KV-Cache 재로딩 지연을 방지
+        self.num_ctx = num_ctx or (settings.ollama_num_ctx if settings else DEFAULT_OLLAMA_NUM_CTX)
+        self.timeout_sec = timeout_sec or (settings.llm_timeout_seconds if settings else 30.0)
+        self.policy = policy or load_intent_policy()
+        self.fast_classifier = fast_classifier
+        self.enable_fast_classifier = bool(settings.enable_fast_classifier) if settings else False
+        self.system_prompt = build_unified_system_prompt(self.policy)
+        self.json_schema = UnifiedLLMOutput.model_json_schema()
+
+    # 멀티턴 누적 조건과 모름 확정 슬롯을 프롬프트에 함께 전달해 중복 재질문 방지
+    def _build_user_payload(
+        self,
+        cleaned_text: str,
+        prev_slots: Optional[WelfareSlots],
+        rule_slots: WelfareSlots,
+        slot_states: Optional[dict[str, str]] = None,
+    ) -> str:
+        known = merge_slots(prev_slots, rule_slots)
+        compact = {k: v for k, v in known.model_dump().items() if v not in (None, [])}
+        unknown_keys = sorted(
+            k for k, status in (slot_states or {}).items() if status == "unknown"
+        )
+        sections: list[str] = []
+        if compact:
+            sections.append(f"[현재까지 확인된 조건]\n{json.dumps(compact, ensure_ascii=False)}")
+        if unknown_keys:
+            sections.append(
+                f"[모름으로 확정된 조건 — 다시 묻지 말 것]\n{json.dumps(unknown_keys, ensure_ascii=False)}"
+            )
+        if not sections:
+            return cleaned_text
+        sections.append(f"[사용자 발화]\n{cleaned_text}")
+        return "\n\n".join(sections)
+
+    def _build_request_body(self, user_content: str) -> dict:
+        body: dict = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": self.system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+            "format": self.json_schema,
+            "stream": False,
+            "options": {"temperature": 0.0, "num_predict": 420, "num_ctx": self.num_ctx},
+        }
+        if self.model.startswith("qwen"):
+            body["think"] = False
+        return body
+
+    # 2안 경량 분류기(활성화 시) 또는 명확한 제어 인텐트로 즉시 처리 가능한지 확인
+    def _try_fast_path(
+        self, cleaned_text: str, prev_slots: Optional[WelfareSlots], rule_slots: WelfareSlots, t0: float
+    ) -> Optional[IntentAnalysisResult]:
+        if self.enable_fast_classifier and self.fast_classifier is not None:
+            fast = self.fast_classifier.try_classify(cleaned_text, merge_slots(prev_slots, rule_slots))
+            if fast is not None:
+                return fast
+
+        # 짧은 명시적 상담원 연결 요청 → ctrl.agent 즉시 분기
+        if len(cleaned_text) <= 25 and DIRECT_HANDOFF_RE.search(cleaned_text):
+            return IntentAnalysisResult(
+                cleaned_text=cleaned_text,
+                intent="ctrl.agent",
+                sentiment="neutral",
+                slots=WelfareSlots(),
+                needs_followup=False,
+                analysis_source="rule_fast",
+                latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+            )
+
+        # 짧은 다시 듣기 요청 → ctrl.repeat 즉시 분기
+        if len(cleaned_text) <= 20 and DIRECT_REPEAT_RE.search(cleaned_text):
+            return IntentAnalysisResult(
+                cleaned_text=cleaned_text,
+                intent="ctrl.repeat",
+                sentiment="neutral",
+                slots=prev_slots or WelfareSlots(),
+                needs_followup=False,
+                analysis_source="rule_fast",
+                latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+            )
+
+        # 질문이 없는 짧은 종료 인사 → ctrl.end 즉시 분기
+        if len(cleaned_text) <= 22 and "?" not in cleaned_text and DIRECT_END_RE.search(cleaned_text):
+            return IntentAnalysisResult(
+                cleaned_text=cleaned_text,
+                intent="ctrl.end",
+                sentiment="positive",
+                slots=WelfareSlots(),
+                needs_followup=False,
+                analysis_source="rule_fast",
+                latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+            )
+        return None
+
+    # 재질문 루프를 막기 위해 검색에 충분한 최소 조건이 채워졌는지 판별
+    def _has_enough_slots(self, intent: str, slots: WelfareSlots, cleaned_text: str) -> bool:
+        if intent == "ask.contact":
+            return True
+        has_region = bool(slots.region_sido or slots.region_sigungu)
+        # 지자체·우리 동네 질문인데 지역이 아직 없으면 재질문을 유지
+        if LOCAL_REGION_REQUIRED_RE.search(cleaned_text) and not has_region:
+            return False
+        if slots.service_name:
+            return True
+        if intent == "ask.apply":
+            return True
+        if intent == "ask.explore":
+            return bool(
+                slots.life_cycle
+                or slots.age is not None
+                or slots.household_type
+                or slots.interest_theme
+                or slots.utility_type
+            )
+        return False
+
+    # 원칙 3 · 3.3E: 이미 확보·모름 확정된 슬롯과 금지 슬롯 4종을 재질문 목록에서 제외
+    def _filter_unresolved_missing(
+        self,
+        missing_slots: list[str],
+        final_slots: WelfareSlots,
+        slot_states: Optional[dict[str, str]],
+    ) -> list[str]:
+        states = slot_states or {}
+        slot_data = final_slots.model_dump()
+        remaining: list[str] = []
+        for raw_name in missing_slots:
+            compact = raw_name.replace(" ", "").lower()
+            if compact in FORBIDDEN_SLOT_KEYS:
+                continue
+            key = normalize_slot_key(raw_name)
+            if key in FORBIDDEN_SLOT_KEYS:
+                continue
+            if states.get(key) in ("explicit", "inferred", "unknown"):
+                continue
+            if key == "region" and (slot_data.get("region_sido") or slot_data.get("region_sigungu")):
+                continue
+            if key == "age" and (slot_data.get("age") is not None or slot_data.get("age_band") or slot_data.get("life_cycle")):
+                continue
+            if key in slot_data and slot_data[key] not in (None, []):
+                continue
+            if key not in remaining:
+                remaining.append(key)
+        return remaining
+
+    # 3.3C·D: 인텐트–슬롯 페어 표와 중앙/지자체 구분으로 필수 누락 슬롯 1개와 선안내-후질문 결정
+    def _evaluate_pair_requirements(
+        self,
+        intent: str,
+        slots: WelfareSlots,
+        cleaned_text: str,
+        slot_states: Optional[dict[str, str]],
+        clarify_count: int,
+    ) -> tuple[list[str], Optional[str]]:
+        if intent not in INFO_INTENTS:
+            return [], None
+        pair_cfg = self.policy.get("pair_table", {}).get(intent, {})
+        catalog = self.policy.get("program_catalog", {})
+        local_only = set(catalog.get("local_only", []))
+        coexisting = set(catalog.get("coexisting_central_local", []))
+
+        required: list[str] = list(pair_cfg.get("required", []))
+        svc = slots.service_name
+        if svc:
+            overrides = pair_cfg.get("overrides", {})
+            if svc in overrides:
+                required.extend(overrides[svc])
+            # 지자체 전용 사업은 모든 정보 인텐트에서 지역 필수, 중앙+지자체 공존 사업은 지역 생략 허용
+            if svc in local_only:
+                required.append("region")
+        if (
+            intent != "ask.contact"
+            and LOCAL_REGION_REQUIRED_RE.search(cleaned_text)
+            and svc not in coexisting
+        ):
+            required.append("region")
+
+        unresolved = self._filter_unresolved_missing(required, slots, slot_states)
+        if not unresolved:
+            return [], None
+
+        # 3.3D 묻는 순서: 제도·출처 결정 슬롯 우선 → 금액·비율 분기 슬롯 순으로 1번에 1개만 질문
+        priority = self.policy.get("slot_ask_priority", [])
+        order_map = {name: idx for idx, name in enumerate(priority)}
+        unresolved.sort(key=lambda s: order_map.get(s, 999))
+        top_slot = unresolved[0]
+
+        templates = self.policy.get("clarify_templates", {}).get(top_slot, {})
+        stage = "first" if clarify_count == 0 else "second"
+        question = templates.get(stage) or templates.get("first")
+        return [top_slot], question
+
+    def _finalize_result(
+        self,
+        cleaned_text: str,
+        raw_content: str,
+        prev_slots: Optional[WelfareSlots],
+        rule_slots: WelfareSlots,
+        t0: float,
+        slot_states: Optional[dict[str, str]] = None,
+        clarify_count: int = 0,
+    ) -> IntentAnalysisResult:
+        parsed = UnifiedLLMOutput.model_validate_json(raw_content)
+        detected_services = extract_all_services_rule(cleaned_text)
+
+        if parsed.crisis_flag in ("clear_crisis", "ambiguous_check"):
+            return IntentAnalysisResult(
+                cleaned_text=cleaned_text,
+                intent="crisis_emergency" if parsed.crisis_flag == "clear_crisis" else parsed.intent,
+                sentiment=parsed.sentiment,
+                crisis_flag=parsed.crisis_flag,
+                crisis_rule=parsed.crisis_rule or "r1",
+                slots=prev_slots or WelfareSlots(),
+                needs_followup=False,
+                missing_slots=[],
+                followup_question=None,
+                topic_changed=False,
+                pair_id=parsed.intent,
+                standalone_query=None,
+                detected_services=[],
+                analysis_source="qwen_unified",
+                latency_ms=round((time.perf_counter() - t0) * 1000, 1),
+            )
+
+        # 주제 전환 감지: 직전 service_name과 다른 새 복지 제도가 언급되면 용건 슬롯만 초기화(프로필 유지)
+        new_service = rule_slots.service_name or parsed.slots.service_name
+        prev_service = prev_slots.service_name if prev_slots is not None else None
+        topic_changed = bool(prev_service and new_service and new_service != prev_service)
+
+        if parsed.intent in NON_SEARCH_INTENTS:
+            final_slots = WelfareSlots()
+            topic_changed = False
+            detected_services = []
+        elif parsed.intent == "ctrl.correct":
+            # 정정 발화는 이전 프로필을 유지하되 새로 정정된 가구·지역·제도로 덮어쓰기
+            base = prev_slots
+            if base is not None and (rule_slots.household_type or parsed.slots.household_type):
+                base = base.model_copy(update={"household_type": []})
+            final_slots = merge_slots(base, parsed.slots, rule_slots, topic_changed=topic_changed)
+        else:
+            final_slots = merge_slots(prev_slots, parsed.slots, rule_slots, topic_changed=topic_changed)
+
+        needs_followup = parsed.needs_followup
+        missing_slots = self._filter_unresolved_missing(parsed.missing_slots, final_slots, slot_states)
+        followup_question = parsed.followup_question if needs_followup else None
+        if followup_question and FORBIDDEN_SLOT_REQUEST.search(followup_question):
+            followup_question = None
+
+        max_clarify = int(self.policy.get("routing_policy", {}).get("max_clarify_turns", 2))
+        effective_clarify = 0 if topic_changed else clarify_count
+
+        # 동명이지역(단독 '광주'·'고성'·공통 구 이름)은 임의 추정하지 않고 1회 확인 질문 우선
+        ambiguous_q = (
+            detect_ambiguous_region(cleaned_text, final_slots, prev_slots=prev_slots)
+            if parsed.intent in INFO_INTENTS or parsed.intent == "ctrl.correct"
+            else None
+        )
+        if ambiguous_q and effective_clarify < max_clarify:
+            final_slots = final_slots.model_copy(update={"region_sido": None})
+            needs_followup = True
+            missing_slots = ["region"]
+            followup_question = ambiguous_q
+        else:
+            # 3.3C 페어 표 기반 필수 슬롯 검증 (1번에 1개, 1차 선안내-후질문 / 2차 패러프레이즈)
+            pair_missing, pair_question = self._evaluate_pair_requirements(
+                parsed.intent, final_slots, cleaned_text, slot_states, effective_clarify
+            )
+            if pair_missing and effective_clarify < max_clarify:
+                needs_followup = True
+                missing_slots = pair_missing
+                followup_question = pair_question or followup_question
+            elif needs_followup and (
+                effective_clarify >= max_clarify
+                or (parsed.missing_slots and not missing_slots)
+                or self._has_enough_slots(parsed.intent, final_slots, cleaned_text)
+            ):
+                needs_followup = False
+                missing_slots = []
+                followup_question = None
+            elif needs_followup and not followup_question and missing_slots:
+                top_slot = missing_slots[0]
+                tpl = self.policy.get("clarify_templates", {}).get(top_slot, {})
+                followup_question = tpl.get("first" if effective_clarify == 0 else "second")
+
+        pair_id = (
+            f"{parsed.intent}:{final_slots.service_name}"
+            if final_slots.service_name and parsed.intent in INFO_INTENTS
+            else parsed.intent
+        )
+        standalone_query = build_standalone_query(cleaned_text, parsed.intent, final_slots)
+
+        return IntentAnalysisResult(
+            cleaned_text=cleaned_text,
+            intent=parsed.intent,
+            sentiment=parsed.sentiment,
+            crisis_flag=parsed.crisis_flag,
+            crisis_rule=parsed.crisis_rule,
+            slots=final_slots,
+            needs_followup=needs_followup,
+            missing_slots=missing_slots,
+            followup_question=followup_question,
+            topic_changed=topic_changed,
+            pair_id=pair_id,
+            standalone_query=standalone_query,
+            detected_services=detected_services,
+            analysis_source="qwen_unified",
+            latency_ms=round((time.perf_counter() - t0) * 1000, 1),
+        )
+
+    # 동기 방식 발화 분석 (단위 테스트·배치 평가용)
+    def analyze(
+        self,
+        cleaned_text: str,
+        *,
+        prev_slots: Optional[WelfareSlots] = None,
+        slot_states: Optional[dict[str, str]] = None,
+        clarify_count: int = 0,
+    ) -> IntentAnalysisResult:
+        t0 = time.perf_counter()
+        rule_slots = extract_slots_rule(cleaned_text)
+
+        fast = self._try_fast_path(cleaned_text, prev_slots, rule_slots, t0)
+        if fast is not None:
+            return fast
+
+        payload = self._build_user_payload(cleaned_text, prev_slots, rule_slots, slot_states)
+        body = self._build_request_body(payload)
+        with httpx.Client(timeout=self.timeout_sec) as client:
+            resp = client.post(f"{self.base_url}/api/chat", json=body)
+            resp.raise_for_status()
+            raw = resp.json()["message"]["content"]
+        return self._finalize_result(
+            cleaned_text, raw, prev_slots, rule_slots, t0, slot_states=slot_states, clarify_count=clarify_count
+        )
+
+    # 비동기 방식 발화 분석 (FastAPI SSE 스트리밍 엔드포인트용)
+    async def aanalyze(
+        self,
+        cleaned_text: str,
+        *,
+        prev_slots: Optional[WelfareSlots] = None,
+        slot_states: Optional[dict[str, str]] = None,
+        clarify_count: int = 0,
+    ) -> IntentAnalysisResult:
+        t0 = time.perf_counter()
+        rule_slots = extract_slots_rule(cleaned_text)
+
+        fast = self._try_fast_path(cleaned_text, prev_slots, rule_slots, t0)
+        if fast is not None:
+            return fast
+
+        payload = self._build_user_payload(cleaned_text, prev_slots, rule_slots, slot_states)
+        body = self._build_request_body(payload)
+        async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
+            resp = await client.post(f"{self.base_url}/api/chat", json=body)
+            resp.raise_for_status()
+            raw = resp.json()["message"]["content"]
+        return self._finalize_result(
+            cleaned_text, raw, prev_slots, rule_slots, t0, slot_states=slot_states, clarify_count=clarify_count
+        )

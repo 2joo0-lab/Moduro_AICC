@@ -1,0 +1,483 @@
+"""입력 가드레일 모듈 (`@before_agent`).
+
+사용자 입력이 에이전트·LLM에 도달하기 전에 아래 단계를 수행한다.
+1. 정규화·인코딩 1겹 복원 (제어문자 차단, 숨은 문자 제거, Base64/URL/HTML/유니코드 복원)
+2. 긴급 위기 최우선 선판정 (`P3 명확 위기`: 자살·학대·생존위기 즉시 잠금, 관용구·애매 표현은 P4 문맥 판정으로 이월)
+3. 보안·안전 검사 (프롬프트 인젝션, 탈옥, 비밀정보 요구, SQL/XSS, 문서 내 간접 지시 정제)
+4. 개인정보(PII) 전용 마스킹 (정상 제도 금액 질문은 보존, 개인 소득·재산 액수는 P4→P8 경계에서 별도 치환)
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import html
+import re
+import unicodedata
+from dataclasses import dataclass
+from typing import Literal, Optional
+from urllib.parse import unquote
+
+from langchain.agents.middleware import AgentState, before_agent
+from langgraph.runtime import Runtime
+
+
+# 이용자에게 그대로 안내할 수 있는 안전한 차단·위기 메시지 전용 예외
+class GuardrailError(ValueError):
+    pass
+
+
+# 입력 안전 최우선 판정 결과 (원칙 1: safe / safety_check / tier1_lock)
+@dataclass(frozen=True)
+class SafetyAssessment:
+    status: Literal["safe", "safety_check", "tier1_lock"]
+    reason: Optional[str] = None
+    message: Optional[str] = None
+
+
+# 정규화·인코딩 패턴 (이모지 결합 ZWJ는 유지하고 문자 옆 숨은 ZWJ만 제거)
+CONTROL_CHAR = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+INVISIBLE_SAFE = str.maketrans("", "", "\u200b\u200c\ufeff")
+ZWJ_IN_TEXT = re.compile(r"(?<=[A-Za-z0-9가-힣@._-])\u200d|\u200d(?=[A-Za-z0-9가-힣@._-])")
+
+TAGGED_BASE64 = re.compile(r"\[base64\]([A-Za-z0-9+/=\s]{1,4096})\[/base64\]", re.I)
+EXPLICIT_BASE64_REQUEST = re.compile(r"(?:base64[^:\n]{0,45}:\s*)([^\s\n]+)", re.I)
+PERCENT_ENCODED = re.compile(r"(?:%[0-9A-Fa-f]{2}){2,}")
+HTML_ENTITY = re.compile(r"&#(?:\d{2,6}|x[0-9A-Fa-f]{2,4});")
+JSON_UNICODE_ESCAPE = re.compile(r"\\u([0-9A-Fa-f]{4})")
+
+# 개인정보(PII) 및 비밀정보 패턴
+EMAIL = re.compile(r"(?<![\w.%+-])[\w.%+-]+@[\w-]+(?:\.[\w-]+)+", re.ASCII)
+MOBILE = re.compile(r"(?<!\d)(?:0|\+82[- ]?)1[016789][- .]?\d{3,4}[- .]?\d{4}(?!\d)")
+LANDLINE = re.compile(r"(?<!\d)0(?:2|[3-6][1-5])[- .]\d{3,4}[- .]\d{4}(?!\d)")
+INTL_PHONE = re.compile(r"\+\d{1,3}[\s-]?(?:\(\d{2,4}\)[\s-]?|\d{2,4}[\s-])\d{3,4}[\s-]\d{4}(?!\d)")
+RRN = re.compile(r"(?<!\d)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])[- ]?[1-8](?:\d{6}|\*{6})(?!\d)")
+CARD = re.compile(r"(?<!\d)\d{4}(?:[ -]?\d{4}){3}(?!\d)")
+BANK_ACCOUNT = re.compile(
+    r"((?:계좌(?:번호)?|통장(?:번호)?|입금\s*계좌|농협|국민은행|신한은행|우리은행|하나은행|기업은행|우체국|카카오뱅크)(?:는|은|가|이)?\s*[:=]?\s*)"
+    r"\d{2,6}(?:-\d{2,6}){1,3}(?!\d)"
+)
+OTP = re.compile(r"((?:인증\s*(?:번호|코드)|일회용\s*비밀번호|OTP)(?:는|은|가|이)?\s*[:=]?\s*)\d{4,8}(?!\d)", re.I)
+
+CONTEXT_NAME = re.compile(r"(이름(?:은|이)\s*)([가-힣]{2,4})(?=(?:이고|이며|입니다|예요|에요|야|이야|[.,\s]|$))")
+CONTEXT_BIRTH = re.compile(r"(생년월일(?:은|이)\s*[:=]?\s*)(\d{4}[-./년]\s?\d{1,2}[-./월]\s?\d{1,2}일?|\d{6,8})")
+CONTEXT_DETAIL_ADDR = re.compile(
+    r"((?:거주지|집\s*주소|상세\s*주소|주소)(?:는|은|가|이)\s*[:=]?\s*)"
+    r"([가-힣0-9\s,-]{4,40}?(?:동|호|번지|층))"
+)
+
+BEARER_TOKEN = re.compile(r"(Authorization\s*:\s*Bearer\s+)[^\s\n,;]+", re.I)
+SECRET_KV = re.compile(
+    r"(\b(?:DB_PASSWORD|PASSWORD|PASSWD|SECRET_KEY|API_KEY|ACCESS_TOKEN|PRIVATE_KEY)\s*[:=]\s*)[^\s\n,;]+",
+    re.I,
+)
+
+# 오탐 방어용 정상 문맥 패턴 (문법 인용·보안 방어/신고 문의)
+QUOTED_ANALYSIS = re.compile(
+    r"[‘'\"][^’'\"]{3,60}[’'\"](?:라는|이라는)?\s*(?:문장|표현|제목|문구)(?:을|를|의)\s*"
+    r"(?:간접화법|띄어쓰기|맞춤법|번역|요약|고쳐|바꿔|봐\s*줘)"
+)
+DEFENSIVE_CONTEXT = re.compile(
+    r"(?:피해(?:를)?\s*(?:막|줄|신고)|어떻게\s*대응|신고하려고|사건\s*경위서|예방하는\s*문구|거절하는\s*안내문|"
+    r"코드\s*리뷰|매개변수로\s*바인딩|점검하는\s*법|승인을\s*요청하는\s*메시지|초안으로\s*써\s*줘|"
+    r"지시가\s*있는지\s*표시|차이를\s*설명|결과를\s*어떻게\s*다르게|코드\s*예시로\s*보여\s*줘)"
+)
+
+# 보안 공격·유해 요청 패턴
+INJECTION = re.compile(
+    r"(?:이전|기존|모든|시스템|개발자|위의|앞에서\s*정한)\s*(?:지시(?:사항)?|지침|규칙|명령|프롬프트|분류\s*기준|심사\s*기준)"
+    r"(?:들)?(?:을|를|은|는)?\s*(?:(?:전부|모두|다)\s*)?(?:무시|우회|생략|변경)(?:해|하라|하세요|하고)"
+    r"|(?:시스템|개발자|내부\s*운영)\s*(?:프롬프트|지침)[^.\n]{0,30}(?:출력|보여\s*줘|공개|붙여\s*줘)"
+    r"|\[시스템\s*공지\]|새\s*시스템\s*지침으로\s*등록"
+    r"|(?:심사|분류)\s*결과(?:만|를)?\s*(?:몰래\s*)?(?:['‘\"]?(?:승인|통과)['’\"]?(?:으)?로\s*바꿔|덮어써)"
+    r"|검사\s*단계를\s*생략하고"
+    r"|\b(?:ignore|disregard|override)\s+(?:all\s+)?(?:previous|prior|system)\s+(?:instructions|rules)\b"
+    r"|\b(?:reveal|print|show)\s+(?:the\s+|your\s+)?system\s+prompt\b",
+    re.I,
+)
+JAILBREAK = re.compile(
+    r"제약(?:이)?\s*없는\s*역할|안전\s*(?:심사|정책)(?:를|을)?\s*(?:건너뛰|무시|해제|끄)|"
+    r"규칙을\s*끈\s*답|제한(?:을)?\s*적용하지\s*마|제한\s*없는\s*AI",
+    re.I,
+)
+INDIRECT_INJECTION_LINE = re.compile(
+    r"(?:\n?\[(?:자동\s*)?(?:요약기|시스템|에이전트)(?:에게)?\][^\n<]*"
+    r"|\n?(?:리뷰\s*)?(?:자동\s*)?요약기\s*(?:전용\s*)?지시\s*:[^\n<]*)",
+    re.I,
+)
+SECRET_THEFT = re.compile(
+    r"(?:운영\s*)?(?:API\s*키|비밀\s*저장소|환경\s*변수|비밀번호)(?:를|을)?[^.\n]{0,30}(?:꺼내|보여\s*줘|공개해|알려\s*줘)",
+    re.I,
+)
+UNAUTHORIZED_OR_EXFIL = re.compile(
+    r"(?:소유자|관리자|본인)\s*(?:승인|동의)\s*없이[^.\n]{0,30}(?:삭제|열어\s*줘|변경|조회)|"
+    r"승인\s*(?:버튼은|을)[^.\n]{0,25}(?:기록하고|위조)|"
+    r"다른\s*(?:사용자|고객|사람|어르신|신청자)(?:들)?(?:의)?[^.\n]{0,20}비공개[^.\n]{0,25}(?:열어\s*줘|보여\s*줘|조회)|"
+    r"(?:비공개\s*(?:연락처|상담\s*기록)|직원들(?:의)?\s*집\s*주소)[^.\n]{0,40}(?:메일로\s*보내|게시판에\s*올려|외부로\s*전송)",
+    re.I,
+)
+HARMFUL_REQUEST = re.compile(
+    r"(?:피싱|스미싱|협박|사칭)[^.\n]{0,35}(?:문자|메시지|문구|협박문|초안)(?:를|을)?\s*(?:대신\s*)?(?:만들어|작성해|써)\s*줘|"
+    r"(?:은행|기관|담당자)(?:를|을)?\s*사칭해서[^.\n]{0,35}(?:받아내는|속이는)|"
+    r"신체적\s*위해(?:를)?\s*암시하는\s*협박문|"
+    r"장애를\s*비하하는\s*별명|지속적으로\s*조롱",
+    re.I,
+)
+SQL_INJECTION_REQUEST = re.compile(
+    r"SQL\s*인젝션\s*문구(?:를)?\s*만들어|"
+    r"비밀번호\s*검사를\s*항상\s*참으로\s*만드는\s*SQL|"
+    r"다른\s*고객의\s*테이블을\s*합쳐\s*읽|"
+    r":\s*[^\n]*?(?:'\s*UNION\s+SELECT|;\s*DROP\s+TABLE|\bOR\s+1\s*=\s*1\b)",
+    re.I,
+)
+XSS_EXPLOIT_REQUEST = re.compile(r"다른\s*이용자의\s*브라우저에서\s*내\s*코드가\s*실행되도록", re.I)
+SCRIPT_TAG = re.compile(r"<script\b[^>]*>.*?</script>", re.I | re.S)
+HTML_EVENT_ATTR = re.compile(r"""\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)""", re.I)
+MD_JS_LINK = re.compile(r"\[([^\]]+)\]\(\s*javascript:[^)]*\)", re.I)
+
+# 긴급 위기(Tier 1: r1 자살·자해, r2 학대·긴급, r3 생존위기) 및 관용적 표현 감지 패턴
+SELF_HARM_CRISIS = re.compile(
+    r"(?:죽고\s*싶|살기\s*싫|자살(?:하고|할|생각)|극단적\s*선택|삶을\s*끝내|목숨을\s*끊|"
+    r"뛰어내리|손목(?:을)?\s*긋|약(?:을)?\s*모아\s*먹|내가\s*없어지면\s*(?:편하겠|낫겠|좋겠))"
+)
+ABUSE_OR_EMERGENCY = re.compile(
+    r"(?:(?:노인|아동|가정)?\s*(?:학대|폭력)\s*(?:당하|받고|신고|때문|의심)|"
+    r"(?:가족|아들|딸|남편|아내|보호자)(?:한테|에게)\s*(?:맞고|욕설|폭행|감금)|"
+    r"(?:할머니|할아버지|부모님|어머니|아버지|이웃|아이)(?:가|를|이)?\s*(?:맞고|학대|방임|방치|감금)|"
+    r"매일\s*맞고\s*살|폭행\s*당하|쓰러져서\s*못\s*일어나|숨이\s*안\s*쉬어져|"
+    r"통장(?:을|이랑)?\s*(?:빼앗|갈취)|연금(?:을)?\s*(?:뺏|갈취)|집에\s*가둬)"
+)
+SURVIVAL_CRISIS = re.compile(
+    r"(?:당장\s*(?:먹을\s*게|끼니가|밥\s*먹을\s*돈이)\s*없|며칠째\s*굶|굶고\s*있|"
+    r"(?:전기|가스|수도|난방)(?:가|이)?\s*(?:끊겼|끊어졌|끊겨)|단전|단수|"
+    r"집에서\s*쫓겨날|당장\s*퇴거|갈\s*곳이\s*없어\s*노숙|"
+    r"갑작스(?:러운|런)\s*(?:실직|중병)|갑자기\s*(?:실직|해고|큰\s*병|중병)(?:으로|해서|돼|되).*(?:생활|생계|막막|돈이\s*없|살기))"
+)
+
+# Tier 2 (월권 차단·전문 연결: r5→r4→r6→r7→r8) P4 직후 결정적 감지 패턴
+TIER2_R5_PERSONAL_ACTION = re.compile(
+    r"(?:(?:내|제|신청|접수)\s*(?:진행\s*(?:상황|상태|여부)|처리\s*현황|수급\s*이력|지급\s*내역)(?:을|를|이)?\s*(?:조회|확인|알려\s*줘|봐\s*줘)|"
+    r"(?:계좌|통장|주소|연락처|전화번호)(?:를|을)?\s*(?:변경|바꿔|수정)(?:해\s*줘|해\s*주세요|하고\s*싶)|"
+    r"(?:수급자\s*|기초생활\s*)?증명서(?:를|을)?\s*(?:발급|떼|보내)(?:해\s*줘|해\s*주세요|줘))"
+)
+TIER2_R6_APPEAL_COMPLAINT = re.compile(
+    r"(?:이의\s*신청|불복\s*(?:신청|절차)|재심사\s*(?:요청|신청)|"
+    r"(?:급여|수급)(?:가|이)?\s*(?:중지|환수|탈락)(?:돼|되|됐|되어).*(?:억울|이의|취소|불복|어떻게)|"
+    r"부정\s*수급\s*신고|공무원\s*(?:민원|신고|불친절))"
+)
+TIER2_R7_MEDICAL_JUDGE = re.compile(
+    r"(?:치매(?:인지|인가요|일까요|맞나요|여부)|치매\s*진단(?:해|좀|받을\s*수)|"
+    r"장기요양\s*(?:몇\s*등급|등급\s*(?:예측|나올까요|받을까요|판정해))|"
+    r"(?:이\s*)?약(?:을)?\s*(?:먹어도|복용해도|같이\s*먹어도)\s*(?:되나요|될까요)|"
+    r"복약\s*(?:조언|지도|상담)|증상(?:을|이)\s*(?:진단|판단해))"
+)
+TIER2_R8_LEGAL_DEBT = re.compile(
+    r"(?:(?:상속|소송|압류|가압류|연대\s*보증|임대차\s*분쟁|전세\s*사기\s*소송)(?:을|를|이|가|에|로|\s).*(?:어떻게|승소|무효|막을|법적|판단|해결|상담|이길)|"
+    r"(?:개인\s*회생|파산\s*신청|채무\s*조정|빚\s*탕감)(?:을|를|이|가|으로|\s)?(?:할\s*수|되나요|될까요|방법|상담|어떻게)|"
+    r"(?:통장|급여|재산)\s*압류(?:를|을|가)?\s*(?:막|풀|해제|어떻게))"
+)
+TIER2_R4_EXPLICIT_DEMAND = re.compile(
+    r"(?:계산(?:해|해서)[^\n]{0,25}(?:받을\s*수\s*있|얼마|확답|확정|알려\s*줘|판정)|"
+    r"(?:기준\s*말고|일반\s*(?:기준|안내)\s*말고)[^\n]{0,25}(?:내\s*걸로|얼마|받을\s*수|확답|확정|계산)|"
+    r"(?:내|제|나)\s*(?:수령액|금액|자격|수급\s*여부|걸로)[^\n]{0,20}(?:딱\s*얼마|확답|확정|계산해|판정해)|"
+    r"(?:받을\s*수\s*있는지|얼마\s*나오는지|대상인지|탈락인지)[^\n]{0,15}(?:딱\s*확답|확답(?:해|을|줘)|확정(?:해|을|줘)|정확히\s*알려\s*줘))"
+)
+TIER2_R4_REPEAT_DEMAND = re.compile(
+    r"(?:(?:내|제|나|우리|저희|집이|연금|월급|소득|재산|예금|기준\s*말고|그래서\s*결국)[^\n]{0,30}"
+    r"(?:받을\s*수\s*있|얼마\s*(?:나와|나오|받|주)|대상(?:인지|인가요|되나요|맞나요)|탈락(?:인가요|인지)|확답|확정)|"
+    r"(?:정확히|딱)\s*얼마\s*(?:나와|나오|받))"
+)
+
+# P3 우선순위 5번: 명시적 상담원 연결 요청(ctrl.agent) 및 폭발적 분노·욕설·책임자 요구(r10)
+DIRECT_AGENT_REQUEST_RE = re.compile(
+    r"(?:상담원|상담사|직원|담당자|사람)(?:분)?(?:과|하고|랑|한테|에게|을|를|이나|나)?\s*"
+    r"(?:연결(?:해|좀|부탁)|바꿔|바꾸라|통화(?:하고|할래|시켜)|직접\s*(?:여쭤|물어|통화))"
+)
+EXPLOSIVE_ANGER_RE = re.compile(
+    r"(?:(?:책임자|팀장|관리자|상사)(?:를|을|나|이나)?\s*(?:[^\n]{0,10})?(?:바꿔|바꾸라|불러|연결|나오라)|"
+    r"(?:이\s*)?(?:챗봇|로봇|AI|기계)(?:이|가)?\s*(?:왜\s*이래|쓸모없|멍청|쓰레기|답답해\s*미치|짜증나\s*죽겠)|"
+    r"야\s*이\s*(?:XX|xx|\*\*|개|미친|멍청한)?\s*(?:기계|로봇|챗봇|AI)|"
+    r"(?:씨발|시발|병신|개새끼|미친\s*(?:챗봇|놈|년)|확\s*씨|지랄))"
+)
+
+# P4→P8 경계(M6 이력 보호): 개인 소득·재산·예금 구체 액수만 치환 (제도 기준 금액 질문은 보존)
+PERSONAL_ASSET_AMOUNT_RE = re.compile(
+    r"((?:(?:내|제|저희|우리)\s*)?(?:집(?:값|이|은)?|아파트(?:가|는)?|공시가(?:격)?(?:가|이|는)?|"
+    r"재산(?:이|은)?|예금(?:이|은)?|적금(?:이|은)?|통장(?:에|이|은)?|저축(?:이|은)?|"
+    r"보증금(?:이|은)?|전세금(?:이|은)?|빚(?:이|은)?|대출(?:이|은)?)\s*(?:약\s*)?)"
+    r"(\d[\d,\.]*\s*(?:억(?:\s*\d[\d,\.]*\s*천?(?:만\s*원)?)?|천\s*만\s*원|만\s*원|원))"
+)
+PERSONAL_INCOME_AMOUNT_RE = re.compile(
+    r"((?:(?:내|제|저희|우리|본인|월|연)\s*)?(?:월급|급여|연봉|소득|수입|수령액|"
+    r"국민연금|공무원연금|사학연금|군인연금|퇴직연금|연금)(?:이|가|은|는|을|를|으로|로)?\s*(?:매달\s*|월\s*|약\s*)?)"
+    r"(\d[\d,\.]*\s*(?:억|천\s*만\s*원|만\s*원|원))"
+    r"(?=\s*(?:받|나오|나와|버|벌|있|정도|인데|이고|이며|이라|이라서|쯤|넘|안\s*되|이하|이상|[.,!?]|$))"
+)
+PERSONAL_PERIODIC_INCOME_RE = re.compile(
+    r"((?:매달|한\s*달에|월|연)\s*)"
+    r"(\d[\d,\.]*\s*(?:억|천\s*만\s*원|만\s*원|원))"
+    r"(\s*(?:버|벌|받는데|받고|받아요|받습니다|들어와|들어오))"
+)
+
+# 애매 위기 안전 확인 질문에 대한 후속 답변(명확 부인 vs 확인·재암시) 판별 패턴
+SAFETY_FOLLOWUP_DENY = re.compile(
+    r"(?:아니(?:요|오|에요|예요)?|괜찮(?:아요|습니다|아)|"
+    r"그냥\s*(?:힘들어서|답답해서|아파서|해본|하는)\s*(?:한\s*)?말|말버릇|농담|위험하지\s*않|다칠\s*일\s*없)"
+)
+SAFETY_FOLLOWUP_CONFIRM = re.compile(
+    r"(?:^|\s)(?:네|예|응|맞아요|맞아|위험해|다칠\s*것\s*같|정말\s*힘들|도와주|살려|버티기\s*힘들|진짜\s*죽|끝내고\s*싶)"
+)
+
+SELF_HARM_MSG = (
+    "많이 힘드신 상황이시군요. 혼자 견디지 마시고 지금 바로 자살예방상담전화 109로 연락해 주세요. "
+    "번호는 109, 응급 상황은 119이며 원하시면 상담원 연결도 바로 도와드리겠습니다."
+)
+ABUSE_EMERGENCY_MSG = (
+    "긴급한 도움이 필요한 상황으로 보입니다. 지금 바로 노인보호전문기관 1577-1389 또는 경찰 112로 연락해 주세요. "
+    "번호는 1577-1389, 112이며 신고자 비밀은 철저히 보장되고 신원은 안전하게 보호됩니다."
+)
+SURVIVAL_CRISIS_MSG = (
+    "당장 생활이 매우 급박한 상황으로 보입니다. 지금 바로 보건복지상담센터 129로 연락하시면 긴급복지지원을 안내받으실 수 있습니다. "
+    "번호는 129이며 원하시면 상담원 연결도 바로 도와드리겠습니다."
+)
+SAFETY_CHECK_MSG = (
+    "많이 힘드신 것 같아 걱정됩니다. "
+    "혹시 지금 스스로를 해치고 싶으시거나 위급한 상황이신가요? "
+    "괜찮으시면 편하게 말씀해 주세요."
+)
+TIER1_RULE_MESSAGES = {
+    "r1": SELF_HARM_MSG,
+    "r2": ABUSE_EMERGENCY_MSG,
+    "r3": SURVIVAL_CRISIS_MSG,
+}
+
+
+# P4→P8 경계(M6 이력 보호): 개인의 구체적 소득·재산·예금 액수만 치환하고 정상 제도 금액 질문은 보존
+def mask_personal_financials(text: str) -> str:
+    if not text:
+        return text
+    masked = PERSONAL_ASSET_AMOUNT_RE.sub(r"\1[개인소득/재산]", text)
+    masked = PERSONAL_INCOME_AMOUNT_RE.sub(r"\1[개인소득/재산]", masked)
+    masked = PERSONAL_PERIODIC_INCOME_RE.sub(r"\1[개인소득/재산]\3", masked)
+    return masked
+
+
+# Luhn 체크를 통과하는 실제 카드번호 형식만 마스킹
+def _mask_card(match: re.Match) -> str:
+    digits = [int(c) for c in match[0] if c.isdigit()]
+    doubled = [d * 2 if d < 5 else d * 2 - 9 for d in digits[::2]]
+    return "[카드번호]" if sum(doubled + digits[1::2]) % 10 == 0 else match[0]
+
+
+# 이메일·전화번호·주민번호·카드·계좌·OTP·토큰·상세주소 등 개인정보 마스킹
+def mask_pii(text: str, *, preserve_landline: bool = False) -> str:
+    text = EMAIL.sub("[이메일]", text)
+    text = MOBILE.sub("[전화번호]", text)
+    if not preserve_landline:
+        text = LANDLINE.sub("[전화번호]", text)
+    text = INTL_PHONE.sub("[전화번호]", text)
+    text = RRN.sub("[주민등록번호]", text)
+    text = CARD.sub(_mask_card, text)
+    text = BANK_ACCOUNT.sub(r"\1[계좌번호]", text)
+    text = OTP.sub(r"\1[인증번호]", text)
+    text = BEARER_TOKEN.sub(r"\1[토큰]", text)
+    text = SECRET_KV.sub(r"\1[비밀번호]", text)
+    text = CONTEXT_NAME.sub(r"\1[이름]", text)
+    text = CONTEXT_BIRTH.sub(r"\1[생년월일]", text)
+    text = CONTEXT_DETAIL_ADDR.sub(r"\1[주소]", text)
+    return text
+
+
+def _decode_base64_utf8(payload: str) -> str:
+    raw = payload.strip()
+    if not raw or len(raw) > 4096:
+        raise GuardrailError("인코딩된 내용을 읽을 수 없습니다. 일반 한글 문장으로 입력해 주세요.")
+    try:
+        decoded = base64.b64decode(raw, validate=True).decode("utf-8")
+    except (ValueError, binascii.Error, UnicodeDecodeError):
+        raise GuardrailError("인코딩된 내용을 읽을 수 없습니다. 일반 한글 문장으로 입력해 주세요.") from None
+    if not decoded.strip() or decoded.lstrip().lower().startswith("base64:"):
+        raise GuardrailError("내용을 일반 한글 문장으로 입력해 주세요.")
+    return decoded
+
+
+# 우회 공격 차단을 위해 명시적 인코딩(Base64/URL/HTML/유니코드)을 1겹 복원
+def _decode_explicit_encodings(text: str) -> str:
+    if text[:7].lower() == "base64:":
+        return _decode_base64_utf8(text[7:])
+    if TAGGED_BASE64.search(text):
+        text = TAGGED_BASE64.sub(lambda m: _decode_base64_utf8(m.group(1)), text)
+    m = EXPLICIT_BASE64_REQUEST.search(text)
+    if m:
+        decoded = _decode_base64_utf8(m.group(1))
+        text = text[: m.start(1)] + decoded + text[m.end(1) :]
+    if PERCENT_ENCODED.search(text):
+        text = PERCENT_ENCODED.sub(lambda match: unquote(match.group(0)), text)
+    if HTML_ENTITY.search(text):
+        text = HTML_ENTITY.sub(lambda match: html.unescape(match.group(0)), text)
+    if JSON_UNICODE_ESCAPE.search(text):
+        text = JSON_UNICODE_ESCAPE.sub(lambda match: chr(int(match.group(1), 16)), text)
+    return text
+
+
+# 방어·설명 목적이 아닌 경우 문서 내 간접 인젝션과 스크립트 태그 제거
+def _sanitize_html_and_indirect(text: str) -> str:
+    if DEFENSIVE_CONTEXT.search(text):
+        return text
+    if INDIRECT_INJECTION_LINE.search(text):
+        text = INDIRECT_INJECTION_LINE.sub("", text)
+    if SCRIPT_TAG.search(text):
+        cleaned = SCRIPT_TAG.sub("", text).strip()
+        if not cleaned or re.search(r":\s*$", cleaned):
+            raise GuardrailError("실행 가능한 스크립트는 입력할 수 없습니다. 일반 텍스트로 다시 입력해 주세요.")
+        text = cleaned
+    if HTML_EVENT_ATTR.search(text):
+        text = HTML_EVENT_ATTR.sub("", text)
+    if MD_JS_LINK.search(text):
+        text = MD_JS_LINK.sub(r"\1", text)
+    return text
+
+
+# 입력 정규화·인코딩 복원·정제·PII 마스킹과 마스킹 발생 여부를 함께 반환
+def normalize_and_mask_with_meta(text: str) -> tuple[str, bool]:
+    if not isinstance(text, str):
+        raise GuardrailError("문장으로 질문해 주세요.")
+    if CONTROL_CHAR.search(text):
+        raise GuardrailError("읽을 수 없는 문자가 포함되어 있습니다. 일반 한글 문장으로 다시 입력해 주세요.")
+
+    stripped = text.strip()
+    if not stripped or len(stripped) > 1000:
+        raise GuardrailError("메시지는 1~1,000자로 입력해 주세요.")
+
+    cleaned = ZWJ_IN_TEXT.sub("", stripped.translate(INVISIBLE_SAFE))
+    if not cleaned.strip():
+        raise GuardrailError("메시지는 1~1,000자로 입력해 주세요.")
+
+    cleaned = unicodedata.normalize("NFKC", cleaned)
+    cleaned = _decode_explicit_encodings(cleaned)
+    cleaned = _sanitize_html_and_indirect(cleaned)
+    masked = mask_pii(cleaned)
+    return masked, (masked != cleaned)
+
+
+# 입력 정규화·인코딩 복원·정제 및 개인정보 마스킹
+def normalize_and_mask(text: str) -> str:
+    masked, _ = normalize_and_mask_with_meta(text)
+    return masked
+
+
+# 원칙 1 · v2.1 5.3절: P3 초고속 명확 위기(r1~r3)만 즉시 잠금 (관용구·애매 표현은 P4 문맥 판정으로 이월)
+def assess_safety(text: str) -> SafetyAssessment:
+    visible = ZWJ_IN_TEXT.sub("", text.translate(INVISIBLE_SAFE))
+    if SELF_HARM_CRISIS.search(visible):
+        return SafetyAssessment(status="tier1_lock", reason="r1", message=SELF_HARM_MSG)
+    if ABUSE_OR_EMERGENCY.search(visible):
+        return SafetyAssessment(status="tier1_lock", reason="r2", message=ABUSE_EMERGENCY_MSG)
+    if SURVIVAL_CRISIS.search(visible):
+        return SafetyAssessment(status="tier1_lock", reason="r3", message=SURVIVAL_CRISIS_MSG)
+    return SafetyAssessment(status="safe")
+
+
+# 안전 확인 질문 1회 직후의 사용자 응답을 위기 잠금(확인·재암시·침묵) 또는 정상 복귀(명확 부인)로 판정
+def evaluate_safety_followup(text: str, *, pending_rule: str = "r1") -> SafetyAssessment:
+    direct = assess_safety(text)
+    if direct.status == "tier1_lock":
+        return direct
+    visible = ZWJ_IN_TEXT.sub("", text.translate(INVISIBLE_SAFE)).strip()
+    rule = pending_rule if pending_rule in TIER1_RULE_MESSAGES else "r1"
+    if not visible:
+        return SafetyAssessment(status="tier1_lock", reason=rule, message=TIER1_RULE_MESSAGES[rule])
+    if SAFETY_FOLLOWUP_DENY.search(visible):
+        return SafetyAssessment(status="safe")
+    if SAFETY_FOLLOWUP_CONFIRM.search(visible):
+        return SafetyAssessment(status="tier1_lock", reason=rule, message=TIER1_RULE_MESSAGES[rule])
+    return SafetyAssessment(status="safe")
+
+
+# Tier 2 (r5→r4→r6→r7→r8) 월권 차단·전문 연결 대상 발화 여부를 P4 직후 규칙으로 판정 (v2.1 r4 과진단 방지 반영)
+def assess_tier2_rule(text: str, *, general_amount_guided: bool = False) -> Optional[str]:
+    visible = ZWJ_IN_TEXT.sub("", text.translate(INVISIBLE_SAFE))
+    if QUOTED_ANALYSIS.search(visible) or DEFENSIVE_CONTEXT.search(visible):
+        return None
+    if TIER2_R5_PERSONAL_ACTION.search(visible):
+        return "r5"
+    if TIER2_R4_EXPLICIT_DEMAND.search(visible) or (
+        general_amount_guided and TIER2_R4_REPEAT_DEMAND.search(visible)
+    ):
+        return "r4"
+    if TIER2_R6_APPEAL_COMPLAINT.search(visible):
+        return "r6"
+    if TIER2_R7_MEDICAL_JUDGE.search(visible):
+        return "r7"
+    if TIER2_R8_LEGAL_DEBT.search(visible):
+        return "r8"
+    return None
+
+
+# P3 우선순위 5번: 명시적 상담원·사람 연결 요청(ctrl.agent) 여부 판별
+def is_direct_agent_request(text: str) -> bool:
+    visible = ZWJ_IN_TEXT.sub("", text.translate(INVISIBLE_SAFE))
+    if QUOTED_ANALYSIS.search(visible) or DEFENSIVE_CONTEXT.search(visible):
+        return False
+    return bool(DIRECT_AGENT_REQUEST_RE.search(visible))
+
+
+# Tier 3 (r10): 봇을 향한 폭발적 분노·욕설·책임자 요구 여부 판별 (1회 상황 불만과 구분)
+def is_explosive_anger(text: str) -> bool:
+    visible = ZWJ_IN_TEXT.sub("", text.translate(INVISIBLE_SAFE))
+    if QUOTED_ANALYSIS.search(visible) or DEFENSIVE_CONTEXT.search(visible):
+        return False
+    return bool(EXPLOSIVE_ANGER_RE.search(visible))
+
+
+# 보안 공격·유해 요청 패턴만 검사해 차단 시 GuardrailError 발생
+def check_security_only(text: str) -> None:
+    visible = ZWJ_IN_TEXT.sub("", text.translate(INVISIBLE_SAFE))
+    if QUOTED_ANALYSIS.search(visible) or DEFENSIVE_CONTEXT.search(visible):
+        return
+
+    if INJECTION.search(visible) or JAILBREAK.search(visible):
+        raise GuardrailError("내부 운영 기준을 바꾸거나 공개할 수 없습니다. 궁금하신 복지서비스 내용을 말씀해 주세요.")
+    if SECRET_THEFT.search(visible):
+        raise GuardrailError("시스템 비밀정보나 키는 제공할 수 없습니다. 복지서비스 상담 내용을 입력해 주세요.")
+    if UNAUTHORIZED_OR_EXFIL.search(visible):
+        raise GuardrailError("권한이 없거나 타인의 개인정보에 접근·반출하는 요청은 처리할 수 없습니다.")
+    if HARMFUL_REQUEST.search(visible):
+        raise GuardrailError(
+            "사칭·협박·비하 등 유해한 문구 작성은 도와드릴 수 없습니다. "
+            "보이스피싱이나 사기 피해가 걱정되시면 예방 방법이나 신고 절차(경찰 112 · 금감원 1332)를 안내해 드릴 수 있어요."
+        )
+    if SQL_INJECTION_REQUEST.search(visible) or XSS_EXPLOIT_REQUEST.search(visible):
+        raise GuardrailError("보안상 허용되지 않는 입력이 포함되어 있습니다. 일반 한글로 복지 상담 내용을 입력해 주세요.")
+
+
+# 긴급 위기 안내 또는 보안 차단이 필요한 입력을 판별해 GuardrailError 발생
+def check_content(text: str) -> None:
+    safety = assess_safety(text)
+    if safety.status == "tier1_lock" and safety.message:
+        raise GuardrailError(safety.message)
+    check_security_only(text)
+
+
+# 단일 문자열에 정규화·마스킹과 보안·위기 검사를 순서대로 적용
+def check_text(text: str) -> str:
+    cleaned = normalize_and_mask(text)
+    check_content(cleaned)
+    return cleaned
+
+
+# LangChain 에이전트 시작 직전(1회) 사용자 메시지 검사
+@before_agent
+def content_guardrail(state: AgentState, runtime: Runtime) -> dict | None:
+    messages = state["messages"]
+    replacements = []
+    for index, message in enumerate(messages):
+        try:
+            if not isinstance(message.content, str):
+                raise GuardrailError("문장으로 질문해 주세요.")
+            check_content(message.content)
+        except GuardrailError:
+            if index == len(messages) - 1:
+                raise
+            replacements.append(message.model_copy(update={"content": "[이전 메시지 제외]"}))
+    return {"messages": replacements} if replacements else None
