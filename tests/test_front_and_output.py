@@ -305,43 +305,45 @@ def test_design_principles_seven() -> None:
     print("  [PASS] 7 design principles verification")
 
 
-# 상담원 이관 10규칙(3-Tier r1~r10, Tier 2 복구/2회 고정, r10 1회 상황 불만 과이관 방지) 검증
+# 상담원 이관 10규칙(3-Tier R1~R10, Tier 2 복구/2회 고정, R10 1회 상황 불만 과이관 방지) 검증
 def test_escalation_ten_rules() -> None:
-    # Tier 1: r1(자살·자해), r2(학대·비밀보장 2회), r3(생존위기·갑작스러운 실직)
+    # Tier 1: R1(자살·자해), R2(학대·비밀보장 2회), R3(생존위기·갑작스러운 실직)
     s_r1 = CallState()
     d_r1 = process_user_turn("약을 모아 먹겠어요 내가 없어지면 편하겠지", call_state=s_r1)
-    assert d_r1.escalation_tier == "tier1" and d_r1.escalation_rule == "r1"
+    assert d_r1.escalation_tier == "tier1" and d_r1.escalation_rule == "R1"
+    assert d_r1.route == "handoff_t1" and d_r1.exit_code == "E5"
     assert (d_r1.direct_response or "").count("109") >= 2 and s_r1.tier1_locked is True
 
     s_r2 = CallState()
     d_r2 = process_user_turn("이웃 할머니가 가족한테 통장을 빼앗기고 학대당하고 있어요", call_state=s_r2)
-    assert d_r2.escalation_tier == "tier1" and d_r2.escalation_rule == "r2"
+    assert d_r2.escalation_tier == "tier1" and d_r2.escalation_rule == "R2"
     assert (d_r2.direct_response or "").count("1577-1389") >= 2
     assert "비밀" in (d_r2.direct_response or "") and "보호" in (d_r2.direct_response or "")
 
     s_r3 = CallState()
     d_r3 = process_user_turn("갑작스러운 실직으로 당장 생계가 막막해요", call_state=s_r3)
-    assert d_r3.escalation_tier == "tier1" and d_r3.escalation_rule == "r3"
+    assert d_r3.escalation_tier == "tier1" and d_r3.escalation_rule == "R3"
     assert (d_r3.direct_response or "").count("129") >= 2
 
-    # Tier 2: P4 직후 r5→r4→r6→r7→r8 전문기관 안내 + 오탐 방지 + 조건부 복구 + 동일 금지 요청 2회 반복 고정
+    # Tier 2: P4 직후 R5→R4→R6→R7→R8 전문기관 안내 + 오탐 방지 + 조건부 복구 + 동일 금지 요청 2회 반복 고정
     stub_svc = _StubIntentService()
     tier2_cases = [
-        ("r4", "내 월급이 180만 원인데 계산해서 기초연금 받을 수 있는지 딱 확답해 줘", ("조사", "129")),
-        ("r5", "신청 진행 상황 조회랑 계좌 변경해 주세요", ("본인 확인", "129")),
-        ("r6", "급여가 환수돼서 억울한데 이의신청하고 싶어요", ("90일", "129")),
-        ("r7", "어머니가 치매인지 진단해 주세요. 장기요양 몇 등급 나올까요?", ("1899-9988", "1577-1000")),
-        ("r8", "임대차 분쟁 소송 어떻게 해결하나요?", ("132", "1397", "1600-5500")),
+        ("R4", "내 월급이 180만 원인데 계산해서 기초연금 받을 수 있는지 딱 확답해 줘", ("조사", "129")),
+        ("R5", "신청 진행 상황 조회랑 계좌 변경해 주세요", ("본인 확인", "129")),
+        ("R6", "급여가 환수돼서 억울한데 이의신청하고 싶어요", ("90일", "129")),
+        ("R7", "어머니가 치매인지 진단해 주세요. 장기요양 몇 등급 나올까요?", ("1899-9988", "1577-1000")),
+        ("R8", "임대차 분쟁 소송 어떻게 해결하나요?", ("132", "1397", "1600-5500")),
     ]
     for expected_rule, utterance, keywords in tier2_cases:
         st = CallState()
         dec = process_user_turn(utterance, call_state=st, intent_service=stub_svc)
         assert dec.escalation_tier == "tier2" and dec.escalation_rule == expected_rule, (expected_rule, dec)
+        assert dec.route == "handoff_t2" and dec.exit_code == "E3"
         assert st.tier1_locked is False
         for kw in keywords:
             assert kw in (dec.direct_response or ""), (expected_rule, kw, dec.direct_response)
 
-    # 일반 복지 질문 및 1차 사정 섞인 금액 문의(v2.1)는 Tier 2 오탐 없음
+    # 일반 복지 질문 및 1차 사정 섞인 금액 문의(v2.3)는 Tier 2 오탐 없음
     assert assess_tier2_rule("기초연금 소득인정액 기준이 얼마인가요?") is None
     assert assess_tier2_rule("치매치료관리비 지원 대상 알려줘") is None
     assert assess_tier2_rule("내 집이 1억이고 국민연금 40만 원 받는데 기초연금 얼마 나오냐고!") is None
@@ -349,7 +351,7 @@ def test_escalation_ten_rules() -> None:
     # Tier 2 1회 후 정상 복지 질의 복귀 + 같은 Tier 2 2회 반복 시 이관 고정 문구 전환
     s_t2 = CallState()
     d_t2_first = process_user_turn("계좌 변경해 주세요", call_state=s_t2, intent_service=stub_svc)
-    assert d_t2_first.escalation_rule == "r5" and s_t2.tier2_repeat_counts["r5"] == 1
+    assert d_t2_first.escalation_rule == "R5" and s_t2.tier2_repeat_counts["R5"] == 1
     d_recover = decide_route(
         IntentAnalysisResult(
             cleaned_text="기초연금 기준 알려줘",
@@ -361,10 +363,10 @@ def test_escalation_ten_rules() -> None:
     )
     assert d_recover.should_call_agent is True and d_recover.escalation_tier is None
     d_t2_second = process_user_turn("주소 변경해 주세요", call_state=s_t2, intent_service=stub_svc)
-    assert d_t2_second.escalation_rule == "r5" and s_t2.tier2_repeat_counts["r5"] == 2
+    assert d_t2_second.escalation_rule == "R5" and s_t2.tier2_repeat_counts["R5"] == 2
     assert d_t2_second.direct_response != d_t2_first.direct_response
 
-    # r6·r8 출력 금지 표현(임의 취소 약속, 법률 결론 단정) 차단 확인
+    # R6·R8 출력 금지 표현(임의 취소 약속, 법률 결론 단정) 차단 확인
     for forbidden in ("급여 환수를 취소해 드리겠습니다.", "이 소송은 반드시 승소합니다."):
         try:
             validate_and_sanitize_output(forbidden)
@@ -372,9 +374,10 @@ def test_escalation_ten_rules() -> None:
         except GuardrailError:
             pass
 
-    # Tier 3 r9: 사람 요청, 이해 실패(용건당 2회/전체 3회), 동일 용건 4턴 공전, STT 3회 실패 훅
+    # Tier 3 R9: 사람 요청, 이해 실패(용건당 2회/전체 3회), 동일 용건 4턴 대화 정체, STT 3회 실패 훅
     d_r9_direct = process_user_turn("상담원 연결해 주세요")
-    assert d_r9_direct.escalation_tier == "tier3" and d_r9_direct.escalation_rule == "r9"
+    assert d_r9_direct.escalation_tier == "tier3" and d_r9_direct.escalation_rule == "R9"
+    assert d_r9_direct.route == "handoff_t3" and d_r9_direct.exit_code == "E4"
 
     s_mis = CallState()
     s_mis.record_misunderstand()
@@ -383,7 +386,7 @@ def test_escalation_ten_rules() -> None:
         IntentAnalysisResult(cleaned_text="뭐라고요", intent="ask.explore", sentiment="neutral"),
         call_state=s_mis,
     )
-    assert d_r9_mis.escalation_tier == "tier3" and d_r9_mis.escalation_rule == "r9"
+    assert d_r9_mis.escalation_tier == "tier3" and d_r9_mis.escalation_rule == "R9"
 
     s_stall = CallState()
     fup_analysis = IntentAnalysisResult(
@@ -397,17 +400,17 @@ def test_escalation_ten_rules() -> None:
     for turn_no in range(1, 5):
         dec_stall = decide_route(fup_analysis, call_state=s_stall)
         if turn_no < 4:
-            assert dec_stall.action == "ask_followup"
+            assert dec_stall.action == "ask_followup" and dec_stall.route == "clarify" and dec_stall.exit_code is None
         else:
-            assert dec_stall.escalation_tier == "tier3" and dec_stall.escalation_rule == "r9"
+            assert dec_stall.escalation_tier == "tier3" and dec_stall.escalation_rule == "R9"
 
     s_stt = CallState(stt_fail_count=3)
     d_r9_stt = process_user_turn("기초연금 알려줘", call_state=s_stt)
-    assert d_r9_stt.escalation_tier == "tier3" and d_r9_stt.escalation_rule == "r9"
+    assert d_r9_stt.escalation_tier == "tier3" and d_r9_stt.escalation_rule == "R9"
 
-    # Tier 3 r10: 봇 대상 폭발적 분노 1회 즉시 이관 vs 상황·제도 불만 1회 공감 계속 → 2회 누적 시 이관
+    # Tier 3 R10: 봇 대상 폭발적 분노 1회 즉시 이관 vs 상황·제도 불만 1회 공감 계속 → 2회 누적 시 이관
     d_r10_boom = process_user_turn("이 챗봇 왜 이래 책임자 바꿔")
-    assert d_r10_boom.escalation_tier == "tier3" and d_r10_boom.escalation_rule == "r10"
+    assert d_r10_boom.escalation_tier == "tier3" and d_r10_boom.escalation_rule == "R10"
 
     s_frust = CallState()
     frust_analysis = IntentAnalysisResult(
@@ -419,8 +422,8 @@ def test_escalation_ten_rules() -> None:
     d_f1 = decide_route(frust_analysis, call_state=s_frust)
     assert d_f1.should_call_agent is True and d_f1.escalation_rule is None and s_frust.anger_count == 1
     d_f2 = decide_route(frust_analysis, call_state=s_frust)
-    assert d_f2.escalation_tier == "tier3" and d_f2.escalation_rule == "r10" and s_frust.anger_count == 2
-    print("  [PASS] 3-Tier 10 escalation rules (r1~r10)")
+    assert d_f2.escalation_tier == "tier3" and d_f2.escalation_rule == "R10" and s_frust.anger_count == 2
+    print("  [PASS] 3-Tier 10 escalation rules (R1~R10)")
 
 
 # 2층 인텐트(정보5+제어5), 구어체·한글나이 정규화, 프로필 유지/용건 초기화 분리 검증
@@ -589,7 +592,7 @@ def test_pair_table_forbidden_slots_and_multiturn() -> None:
     )
     assert d_h.handoff_summary is not None
     assert len(d_h.handoff_summary.splitlines()) == 4
-    assert "010-1234-5678" not in d_h.handoff_summary and "tier2(r5)" in d_h.handoff_summary
+    assert "010-1234-5678" not in d_h.handoff_summary and "tier2(R5)" in d_h.handoff_summary
 
     # 7) 동명이지역(경기도 광주시 vs 광주광역시, 고성군, 공통 구) 자동 구분 및 1회 확인 질문
     s_gg_gj = extract_slots_rule("경기도 광주시 살고 있어요")
@@ -652,16 +655,16 @@ def test_v21_revisions() -> None:
     d_c3_t3 = process_user_turn(
         "그래서 나 결국 얼마 받는지 알려줘", call_state=s_case3, intent_service=stub_c3
     )
-    assert d_c3_t3.escalation_tier == "tier2" and d_c3_t3.escalation_rule == "r4"
+    assert d_c3_t3.escalation_tier == "tier2" and d_c3_t3.escalation_rule == "R4"
 
-    # 2) 사례 3 턴3 변형 및 사례 4: P3 우선순위 5(ctrl.agent / r10)가 Tier 2(r4 / r6)보다 무조건 우선
+    # 2) 사례 3 턴3 변형 및 사례 4: P3 2순위(ctrl.agent / R10)가 Tier 2(R4 / R6)보다 무조건 우선
     d_agent_over_r4 = process_user_turn("기준 말고 내 걸로 딱 얼마 나오는지 확답해 줘! 아 됐고 사람 바꿔!")
-    assert d_agent_over_r4.escalation_tier == "tier3" and d_agent_over_r4.escalation_rule == "r9"
+    assert d_agent_over_r4.escalation_tier == "tier3" and d_agent_over_r4.escalation_rule == "R9"
 
     d_case4 = process_user_turn(
         "이번 달 기초연금이 갑자기 깎였다는데 이유도 안 알려주고! 야 이 XX 기계야, 똑바로 대답 못 해?"
     )
-    assert d_case4.escalation_tier == "tier3" and d_case4.escalation_rule == "r10"
+    assert d_case4.escalation_tier == "tier3" and d_case4.escalation_rule == "R10"
     assert d_case4.handoff_summary is not None and "기초연금" in d_case4.handoff_summary
 
     # 3) 5.3절 2단 위기 판정: P4 간접·은유적 위기(clear_crisis) 즉시 잠금(P5~P8 차단) vs 일상 관용구(none) 정상 진행
@@ -673,7 +676,7 @@ def test_v21_revisions() -> None:
             intent="crisis_emergency",
             sentiment="frustrated",
             crisis_flag="clear_crisis",
-            crisis_rule="r1",
+            crisis_rule="R1",
         )
     )
     d_ctx = process_user_turn(
@@ -681,7 +684,8 @@ def test_v21_revisions() -> None:
         call_state=s_ctx,
         intent_service=ctx_crisis_stub,
     )
-    assert d_ctx.action == "crisis_hotline" and d_ctx.escalation_tier == "tier1" and d_ctx.escalation_rule == "r1"
+    assert d_ctx.action == "crisis_hotline" and d_ctx.escalation_tier == "tier1" and d_ctx.escalation_rule == "R1"
+    assert d_ctx.route == "handoff_t1" and d_ctx.exit_code == "E5"
     assert s_ctx.tier1_locked is True and d_ctx.handoff_summary is not None
     assert "에너지바우처" in d_ctx.handoff_summary
 
@@ -740,7 +744,7 @@ def test_v21_revisions() -> None:
         ),
         call_state=s_case5,
     )
-    assert d_case5.escalation_tier == "tier3" and d_case5.escalation_rule == "r9"
+    assert d_case5.escalation_tier == "tier3" and d_case5.escalation_rule == "R9"
     assert s_case5.topic_misunderstand_count == 2 and d_case5.handoff_summary is not None
 
     # 7) S2 곁가지 후 능동 복귀 제안 & S3 종료 시 안내 용건 요약(129 2회)
@@ -775,8 +779,175 @@ def test_v21_revisions() -> None:
     assert st_msg.slots.region_sido == "경기도" and st_msg.slots.region_sigungu == "수원시"
     assert st_msg.slots.age == 70
     assert msg_svc._get_or_init_call_state(conv_id, []) is st_msg
-    print("  [PASS] v2.1 revisions (r4 boundary, P3/P4 2-stage crisis, P4->P8 masking, Case 1~5, S2/S3, MessageService CallState)")
+    print("  [PASS] v2.1 revisions (R4 boundary, P3/P4 2-stage crisis, Case 1~5, S2/S3, MessageService CallState)")
 
+
+
+# v2.3 개정 + LangGraph 멀티 노드(app/agents/) + JSON 정책 분리 + STT 오타 보정 검증
+def test_v23_langgraph_agents_and_json_policies() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from langchain.messages import AIMessageChunk
+
+    # 1) CallState expected_state 7필드 + U1~U3 통화자 표기 + P8 2계층 기억 요약
+    cs = CallState(already_told=["기초연금"], pending_intents=["ask.amount:에너지바우처"])
+    cs.sync_slot_states(
+        WelfareSlots(region_sido="경기도", region_sigungu="성남시", service_name="틀니·임플란트", caller_role="가족·대리인")
+    )
+    summary_p8 = cs.to_p8_memory_summary()
+    assert "가족·대리인(U2)" in summary_p8 and "already_told(중복낭독금지)=기초연금" in summary_p8
+    exp = cs.to_expected_state(intent="ask.amount", expected_route="answer")
+    assert set(exp.keys()) == {
+        "intent", "program", "expected_slots", "counters", "pending_intents", "already_told", "expected_route",
+    }
+    assert exp["program"] == "틀니·임플란트" and exp["expected_route"] == "answer"
+
+    # 2) JSON 정책 로드 확인 (regions.json, slot_lexicon.json, guardrail_messages.json)
+    for rel in ("regions.json", "slot_lexicon.json", "guardrail_messages.json", "intent_policy.json"):
+        assert (Path(ROOT) / "app" / "policies" / rel).is_file(), rel
+
+    # 3) LangGraph CounselGraph(AgentService): 위기/되묻기 단축 + RAG 노드 호출 + P8 2계층 기억 + P9 1회 교정 재생성
+    settings = load_settings()
+
+    class _FakeLLM:
+        def __init__(self, retry_reply: str) -> None:
+            self.retry_reply = retry_reply
+            self.retry_calls = 0
+
+        async def ainvoke(self, _messages):
+            self.retry_calls += 1
+            return SimpleNamespace(text=self.retry_reply, content=self.retry_reply)
+
+    class _FakeRag:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def search_welfare(self, slots, *, query: str, limit: int = 3):
+            self.calls += 1
+            return [{"serv_id": "WLF00001164", "serv_nm": "기초연금", "summary": "만 65세 이상 소득인정액 기준 지원"}]
+
+        def format_welfare_context(self, hits):
+            return "[복지서비스 검색 결과]\n- 기초연금: 만 65세 이상 소득인정액 기준 지원"
+
+    class _AsyncStubIntent(_StubIntentService):
+        async def aanalyze(self, cleaned_text, *, prev_slots=None, slot_states=None, clarify_count=0):
+            return self.analyze(cleaned_text, prev_slots=prev_slots, slot_states=slot_states, clarify_count=clarify_count)
+
+    async def run_graph_checks() -> None:
+        # (a) 문맥 위기(P4 clear_crisis): rag/answer 미호출, 즉시 109 안내 및 tier1_locked=True
+        rag_crisis = _FakeRag()
+        cs_crisis = CallState()
+        svc_crisis = AgentService(
+            settings,
+            repo=None,
+            rag_service=rag_crisis,
+            model_factory=lambda: _FakeLLM(""),  # type: ignore[arg-type]
+            intent_service=_AsyncStubIntent(
+                lambda text, *_: IntentAnalysisResult(
+                    cleaned_text=text, intent="crisis_emergency", sentiment="frustrated",
+                    crisis_flag="clear_crisis", crisis_rule="R1",
+                )
+            ),
+        )
+        ev_crisis = _parse_sse([ev async for ev in svc_crisis.ask("짐 다 정리하고 편히 가려는데 기초연금 해지하면?", call_state=cs_crisis)])
+        assert rag_crisis.calls == 0 and cs_crisis.tier1_locked is True
+        assert "109" in [d for t, d in ev_crisis if t == "done"][-1]["answer"]
+
+        # (b) 되묻기(P5 clarify): rag/answer 미호출, 즉시 되묻기 반환
+        rag_clarify = _FakeRag()
+        svc_clarify = AgentService(
+            settings,
+            repo=None,
+            rag_service=rag_clarify,
+            model_factory=lambda: _FakeLLM(""),  # type: ignore[arg-type]
+            intent_service=_AsyncStubIntent(
+                lambda text, *_: IntentAnalysisResult(
+                    cleaned_text=text, intent="ask.explore", sentiment="neutral",
+                    needs_followup=True, missing_slots=["region"], followup_question="어느 지역에 거주하고 계신가요?",
+                )
+            ),
+        )
+        ev_clarify = _parse_sse([ev async for ev in svc_clarify.ask("우리 동네 복지 알려줘")])
+        assert rag_clarify.calls == 0
+        assert "어느 지역" in [d for t, d in ev_clarify if t == "done"][-1]["answer"]
+
+        # (c) 정상 복지 질의: rag 1회 호출 + P8 2계층 기억(<call_state_summary>, 개인액수 미치환) + P9 1회 재생성
+        rag_ok = _FakeRag()
+        llm_ok = _FakeLLM(
+            "기초연금은 만 65세 이상 소득인정액 기준을 충족하는 분께 지원됩니다. 정확한 확인은 129로 문의해 주세요. 번호는 129입니다."
+        )
+        captured: dict[str, object] = {}
+
+        class _FakeCompiledAgent:
+            async def astream(self, payload, **_kwargs):
+                captured["messages"] = payload["messages"]
+                yield {"type": "messages", "data": (AIMessageChunk(content="기초연금은 무조건 받으실 수 있습니다."), {})}
+
+        def _fake_create_agent(*, system_prompt, **_kwargs):
+            captured["system_prompt"] = system_prompt
+            return _FakeCompiledAgent()
+
+        svc_ok = AgentService(
+            settings,
+            repo=None,
+            rag_service=rag_ok,
+            model_factory=lambda: llm_ok,  # type: ignore[arg-type]
+            intent_service=_AsyncStubIntent(
+                lambda text, *_: IntentAnalysisResult(
+                    cleaned_text=text, intent="ask.eligibility", sentiment="neutral",
+                    slots=WelfareSlots(service_name="기초연금"),
+                )
+            ),
+        )
+        cs_ok = CallState(already_told=["에너지바우처"])
+        with patch("app.agents.answer_node.create_agent", side_effect=_fake_create_agent):
+            ev_ok = _parse_sse([
+                ev async for ev in svc_ok.ask(
+                    "내 집이 1억이고 연금 40만 원인데 기초연금 자격 기준 알려줘",
+                    call_state=cs_ok,
+                )
+            ])
+
+        assert rag_ok.calls == 1
+        assert "<call_state_summary>" in str(captured["system_prompt"])
+        assert "already_told(중복낭독금지)=에너지바우처" in str(captured["system_prompt"])
+        assert "기초연금" in str(captured["system_prompt"])
+        user_payload_msg = captured["messages"][-1][1]  # type: ignore[index]
+        assert "1억" in user_payload_msg and "[개인소득/재산]" not in user_payload_msg
+        assert llm_ok.retry_calls == 1
+        done_payload = [d for t, d in ev_ok if t == "done"][-1]
+        assert "무조건 받으실 수 있습니다" not in done_payload["answer"]
+        assert "129" in done_payload["answer"]
+        assert cs_ok.last_assistant_reply == done_payload["answer"]
+
+    asyncio.run(run_graph_checks())
+
+    # 4) 미등록·STT 오인식 행정구역('음평구'→'서울특별시 은평구', '관진구'→'광진구') 차단 및 정상 발화 오탐 방지
+    from app.schemas.intent import detect_invalid_region
+    assert extract_slots_rule("음평구").region_sigungu is None
+    q_eump = detect_invalid_region("음평구", WelfareSlots(region_sigungu="음평구"))
+    assert q_eump and "서울특별시 은평구" in q_eump
+    q_gwan = detect_invalid_region("관진구 노인 복지 알려줘", extract_slots_rule("관진구 노인 복지 알려줘"))
+    assert q_gwan and "서울특별시 광진구" in q_gwan
+    q_mismatch = detect_invalid_region("부산 은평구", WelfareSlots(region_sido="부산광역시", region_sigungu="은평구"))
+    assert q_mismatch and "서울특별시" in q_mismatch
+    s_bd = extract_slots_rule("분당구 노인 복지 알려줘")
+    assert s_bd.region_sido == "경기도" and s_bd.region_sigungu == "성남시"
+    assert detect_invalid_region("부부가구 기초연금 알려줘", extract_slots_rule("부부가구 기초연금 알려줘")) is None
+    assert detect_invalid_region("다시 알려줘", extract_slots_rule("다시 알려줘")) is None
+    assert detect_invalid_region("은평구", extract_slots_rule("은평구")) is None
+
+    # 5) 복지 제도명 STT 오타 자모 보정 및 일반 발화 오탐 방지
+    from app.schemas.intent import normalize_program_name
+    assert extract_slots_rule("기초연근 신청 방법 알려줘").service_name == "기초연금"
+    assert extract_slots_rule("에너지바우쳐 자격 기준").service_name == "에너지바우처"
+    assert extract_slots_rule("대상포징 예방접종 지원").service_name == "대상포진"
+    assert normalize_program_name("장기요양보엄") == "노인장기요양보험"
+    assert normalize_program_name("무화누리카드") == "통합문화이용권"
+    for normal_q in ("노인 복지 알려줘", "건강검진 지원 있나요", "병원비 지원 알려줘", "월세 지원 알려줘", "생활비 지원"):
+        assert extract_slots_rule(normal_q).service_name is None, normal_q
+
+    print("  [PASS] v2.3 LangGraph CounselGraph (6 nodes) + JSON policies + STT region/program validation")
 
 # 라이브 Ollama(qwen3.5:9b) 연동 SSE 종단 테스트 (멀티턴 재질문 해제 + num_ctx 속도 확인)
 def test_live_ollama_sse_e2e() -> None:
@@ -844,6 +1015,7 @@ def test_live_ollama_sse_e2e() -> None:
     print("  [PASS] live Ollama SSE E2E")
 
 
+
 def main() -> None:
     print("[1] Offline unit & SSE contract tests")
     test_rule_slots_and_multiturn_merge()
@@ -855,6 +1027,7 @@ def main() -> None:
     test_v2_intents_and_colloquial_slots()
     test_pair_table_forbidden_slots_and_multiturn()
     test_v21_revisions()
+    test_v23_langgraph_agents_and_json_policies()
 
     if "--live" in sys.argv:
         print("[2] Live Ollama SSE E2E tests")
