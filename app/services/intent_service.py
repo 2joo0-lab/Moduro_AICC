@@ -27,12 +27,15 @@ from app.schemas.intent import (
     INFO_INTENTS,
     NON_SEARCH_INTENTS,
     POLICY,
+    SUB_DISTRICTS,
     IntentAnalysisResult,
     UnifiedLLMOutput,
     WelfareSlots,
     detect_ambiguous_region,
+    detect_invalid_region,
     extract_all_services_rule,
     extract_slots_rule,
+    is_valid_sigungu,
     load_intent_policy,
     merge_slots,
 )
@@ -157,11 +160,12 @@ def build_unified_system_prompt(policy: dict = POLICY) -> str:
         f"- ltc_grade: {', '.join(cat['ltc_grade'])} 중 1개 / dementia_dx: {', '.join(cat['dementia_dx'])} 중 1개",
         f"- utility_type: {', '.join(cat['utility_type'])} 중 1개 / caller_role: {', '.join(cat['caller_role'])} 중 1개",
         "- region_sido(시/도 정규명), region_sigungu(시/군/구명), age(정수), service_name(표준 제도명), query_keywords(1~4개)",
+        "- 음성 인식(STT) 오타 보정: 발음 유사 오인식('기초연근'->'기초연금', '차산위'->'차상위', '인데아파트'->'공공임대')은 문맥상 표준 복지 용어로 보정해 추출하되, 실제 없는 지역명이나 의도가 불명확한 오타는 추측하지 말고 되묻기(needs_followup=true)로 확인한다.",
         "- 주의: 개인의 구체적인 소득·재산·예금 액수('1억', '40만 원', '3천만 원')는 슬롯과 query_keywords에 저장하지 말고 '내 집'->자가 같은 범주형 사실만 추출.",
         "",
         "[4. 문맥 위기(crisis_flag, crisis_rule) 기준 — P3를 통과한 간접·은유적 위기 및 관용구 판별]",
-        "- clear_crisis: 직접 키워드가 없어도 문맥상 자살·자해 준비/암시('짐 다 정리하고 편히 가려는데 기초연금 해지하면 남은 돈은 가족이 받나요?' -> r1), 가족의 경제적 학대·방임 암시('아들이 연금 통장을 안 줘서 며칠째 물만 마셔요' -> r2), 당장 생존 위기 암시(r3).",
-        "- ambiguous_check: 실제 위기와 경계가 애매한 감정적 표현('요즘 너무 힘들어서 다 내려놓고 싶어', '더 이상 버틸 힘이 없어요' -> r1).",
+        "- clear_crisis: 직접 키워드가 없어도 문맥상 자살·자해 준비/암시('짐 다 정리하고 편히 가려는데 기초연금 해지하면 남은 돈은 가족이 받나요?' -> R1), 가족의 경제적 학대·방임 암시('아들이 연금 통장을 안 줘서 며칠째 물만 마셔요' -> R2), 당장 생존 위기 암시(R3).",
+        "- ambiguous_check: 실제 위기와 경계가 애매한 감정적 표현('요즘 너무 힘들어서 다 내려놓고 싶어', '더 이상 버틸 힘이 없어요' -> R1).",
         "- none: 명백한 일상 관용구·과장 표현과 정상 복지 질문이 함께 있는 경우('아이고 허리 아파 죽겠네, 무릎 수술비 좀 알려줘', '피곤해 죽겠네 기초연금 알려줘') 및 일반 복지 상담 전체 (crisis_rule=null).",
         "",
         "[5. 재질문(needs_followup) 기준 — 검색이 불가능한 경우에만 true]",
@@ -192,8 +196,13 @@ class IntentService:
         self.model = model or (settings.llm_model if settings else DEFAULT_LLM_MODEL)
         raw_url = base_url or (settings.ollama_base_url if settings else DEFAULT_OLLAMA_BASE_URL)
         self.base_url = raw_url.rstrip("/")
-        # app/core/models.py의 make_model()과 num_ctx를 통일해 Ollama KV-Cache 재로딩 지연을 방지
-        self.num_ctx = num_ctx or (settings.ollama_num_ctx if settings else DEFAULT_OLLAMA_NUM_CTX)
+        # app/core/models.py의 make_model()과 num_ctx·keep_alive를 통일해 Ollama KV-Cache 재로딩 지연을 방지
+        self.num_ctx = num_ctx or (
+            settings.ollama_num_ctx if settings and hasattr(settings, "ollama_num_ctx") else DEFAULT_OLLAMA_NUM_CTX
+        )
+        self.keep_alive = (
+            settings.ollama_keep_alive if settings and hasattr(settings, "ollama_keep_alive") else None
+        )
         self.timeout_sec = timeout_sec or (settings.llm_timeout_seconds if settings else 30.0)
         self.policy = policy or load_intent_policy()
         self.fast_classifier = fast_classifier
@@ -237,9 +246,18 @@ class IntentService:
             "stream": False,
             "options": {"temperature": 0.0, "num_predict": 420, "num_ctx": self.num_ctx},
         }
+        if self.keep_alive is not None:
+            body["keep_alive"] = self.keep_alive
         if self.model.startswith("qwen"):
             body["think"] = False
         return body
+
+    # 공개 패스트패스 진입점 (LLM 호출 없이 즉시 분기 가능한 제어 인텐트 판별)
+    def fast_path(
+        self, cleaned_text: str, prev_slots: Optional[WelfareSlots] = None
+    ) -> Optional[IntentAnalysisResult]:
+        t0 = time.perf_counter()
+        return self._try_fast_path(cleaned_text, prev_slots, extract_slots_rule(cleaned_text), t0)
 
     # 2안 경량 분류기(활성화 시) 또는 명확한 제어 인텐트로 즉시 처리 가능한지 확인
     def _try_fast_path(
@@ -444,13 +462,38 @@ class IntentService:
         max_clarify = int(self.policy.get("routing_policy", {}).get("max_clarify_turns", 2))
         effective_clarify = 0 if topic_changed else clarify_count
 
+        # 일반구('분당구'·'영통구' 등)가 LLM에서 직접 들어오면 상위 시·도/시로 정규화
+        if final_slots.region_sigungu and final_slots.region_sigungu in SUB_DISTRICTS:
+            p_sido, p_si = SUB_DISTRICTS[final_slots.region_sigungu]
+            final_slots = final_slots.model_copy(
+                update={
+                    "region_sido": final_slots.region_sido or p_sido,
+                    "region_sigungu": p_si,
+                }
+            )
+
+        # 미등록·STT 오인식 지역명('음평구' 등) 또는 시·도/시·군·구 불일치는 임의 진행하지 않고 후보 지역으로 되묻기
+        invalid_region_q = (
+            detect_invalid_region(cleaned_text, final_slots)
+            if parsed.intent in INFO_INTENTS or parsed.intent in ("ctrl.correct", "chitchat", "out_of_scope")
+            else None
+        )
         # 동명이지역(단독 '광주'·'고성'·공통 구 이름)은 임의 추정하지 않고 1회 확인 질문 우선
         ambiguous_q = (
             detect_ambiguous_region(cleaned_text, final_slots, prev_slots=prev_slots)
-            if parsed.intent in INFO_INTENTS or parsed.intent == "ctrl.correct"
+            if not invalid_region_q and (parsed.intent in INFO_INTENTS or parsed.intent == "ctrl.correct")
             else None
         )
-        if ambiguous_q and effective_clarify < max_clarify:
+        if invalid_region_q:
+            if final_slots.region_sigungu and not is_valid_sigungu(final_slots.region_sigungu):
+                final_slots = final_slots.model_copy(update={"region_sigungu": None})
+            else:
+                final_slots = final_slots.model_copy(update={"region_sido": None, "region_sigungu": None})
+            parsed = parsed.model_copy(update={"intent": "ask.explore"}) if parsed.intent == "out_of_scope" else parsed
+            needs_followup = True
+            missing_slots = ["region"]
+            followup_question = invalid_region_q
+        elif ambiguous_q and effective_clarify < max_clarify:
             final_slots = final_slots.model_copy(update={"region_sido": None})
             needs_followup = True
             missing_slots = ["region"]
