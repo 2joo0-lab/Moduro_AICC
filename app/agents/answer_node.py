@@ -1,0 +1,125 @@
+"""P8 본응답 생성 노드 (`answer_node`).
+
+- v2.3 2계층 기억 입력: 최근 4턴(`HISTORY_MESSAGES=8`) 원문 대화 + `<call_state_summary>` 요약을 조합한다.
+- P4→P8 개인 소득·재산 액수 치환을 제거하고 P8 금지 지침 + P9 1회 교정 재생성 2중 방어선을 적용한다.
+- LangChain `create_agent` + `make_default_middlewares`로 스트리밍 생성하며 청크 단위 실시간 검사를 수행한다.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from contextlib import aclosing
+from typing import TYPE_CHECKING, Any
+
+from langchain.agents import create_agent
+from langchain.messages import AIMessageChunk
+from langgraph.config import get_stream_writer
+from langgraph.runtime import Runtime
+
+from app.agents.state import CounselState, TurnContext
+from app.guardrails import GuardrailError, check_stream_chunk, make_default_middlewares
+from app.policies.prompts import WELFARE_SYSTEM_PROMPT
+
+if TYPE_CHECKING:
+    from langchain_ollama import ChatOllama
+
+    from app.core.settings import Settings
+
+# P8 2계층 기억: 최근 4턴(8메시지) 원문 + CallState 구조화 요약
+HISTORY_MESSAGES = 8
+
+
+def build_system_prompt(
+    state: CounselState,
+    ctx: TurnContext,
+    rag_service: Any,
+) -> str:
+    decision = state["decision"]
+    assert decision is not None
+    db_hits = state.get("db_hits") or []
+    call_state = ctx.call_state
+
+    context_sections: list[str] = []
+    if call_state is not None:
+        state_summary = call_state.to_p8_memory_summary()
+        if state_summary:
+            context_sections.append(f"<call_state_summary>\n{state_summary}\n</call_state_summary>")
+    if db_hits and rag_service is not None and hasattr(rag_service, "format_welfare_context"):
+        context_sections.append(rag_service.format_welfare_context(db_hits))
+    if (
+        decision.analysis.standalone_query
+        and decision.analysis.standalone_query != decision.analysis.cleaned_text
+    ):
+        context_sections.append(f"[상담 맥락 기준 질의: {decision.analysis.standalone_query}]")
+    elif decision.analysis.intent == "ctrl.repeat" and call_state and call_state.last_assistant_reply:
+        context_sections.append(
+            f"[직전 안내 내용]\n{call_state.last_assistant_reply}\n"
+            "위 내용을 더 쉽고 천천히 2~3문장으로 다시 설명해 주세요."
+        )
+    if decision.empathy_opening_hint:
+        context_sections.append(f"[응대 톤 지시]\n{decision.empathy_opening_hint}")
+
+    if not context_sections:
+        return WELFARE_SYSTEM_PROMPT
+    return f"{WELFARE_SYSTEM_PROMPT}\n\n<reference_context>\n{'\n\n'.join(context_sections)}\n</reference_context>"
+
+
+def make_answer_node(
+    settings: Settings,
+    model_factory: Callable[[], ChatOllama],
+    rag_service: Any,
+):
+    async def answer_node(state: CounselState, runtime: Runtime[TurnContext]) -> dict[str, Any]:
+        ctx = runtime.context
+        writer = get_stream_writer()
+        decision = state["decision"]
+        assert decision is not None
+
+        effective_prompt = build_system_prompt(state, ctx, rag_service)
+        parts: list[str] = []
+        hold_output = False
+
+        try:
+            agent = create_agent(
+                model=model_factory(),
+                tools=[],
+                system_prompt=effective_prompt,
+                middleware=make_default_middlewares(settings.max_conversation_messages),
+            )
+            recent_history = list(ctx.history[-HISTORY_MESSAGES:])
+            stream = agent.astream(
+                {"messages": [*recent_history, ("user", decision.analysis.cleaned_text)]},
+                stream_mode="messages",
+                version="v2",
+            )
+            async with aclosing(stream) as events:
+                async for event in events:
+                    if event["type"] != "messages":
+                        continue
+                    chunk, _ = event["data"]
+                    if not isinstance(chunk, AIMessageChunk) or not (text := chunk.text) or hold_output:
+                        continue
+                    if check_stream_chunk(text):
+                        hold_output = True
+                        continue
+                    parts.append(text)
+                    writer({"type": "delta", "text": text})
+        except GuardrailError as exc:
+            message = str(exc)
+            prefix = "\n\n" if parts else ""
+            writer({"type": "delta", "text": f"{prefix}{message}"})
+            writer({"type": "final", "answer": message, "decision": decision})
+            return {
+                "effective_system_prompt": effective_prompt,
+                "blocked": True,
+                "final_answer": message,
+                "output_warnings": ["blocked_during_generation"],
+            }
+
+        return {
+            "effective_system_prompt": effective_prompt,
+            "raw_answer": "".join(parts),
+            "streamed_parts": parts,
+        }
+
+    return answer_node
