@@ -824,7 +824,10 @@ def test_v23_langgraph_agents_and_json_policies() -> None:
 
         def search_welfare(self, slots, *, query: str, limit: int = 3):
             self.calls += 1
-            return [{"serv_id": "WLF00001164", "serv_nm": "기초연금", "summary": "만 65세 이상 소득인정액 기준 지원"}]
+            return [{
+                "serv_id": "WLF00001164", "serv_nm": "기초연금",
+                "summary": "만 65세 이상 소득인정액 기준 지원", "retrieval": "hybrid",
+            }]
 
         def format_welfare_context(self, hits):
             return "[복지서비스 검색 결과]\n- 기초연금: 만 65세 이상 소득인정액 기준 지원"
@@ -934,6 +937,23 @@ def test_v23_langgraph_agents_and_json_policies() -> None:
         assert "무조건 받으실 수 있습니다" not in done_payload["answer"]
         assert "129" in done_payload["answer"]
         assert cs_ok.last_assistant_reply == done_payload["answer"]
+
+        for hits in (
+            [{"serv_id": "low-score", "score": 39}],
+            [{"serv_id": "local", "source": "지자체", "retrieval": "hybrid"}],
+            RuntimeError("DB unavailable"),
+        ):
+            search = {"side_effect": hits} if isinstance(hits, Exception) else {"return_value": hits}
+            with (
+                patch.object(rag_ok, "search_welfare", **search) as lookup,
+                patch("app.agents.answer_node.create_agent") as create,
+            ):
+                events = _parse_sse([event async for event in svc_ok.ask("기초연금 기준 알려줘")])
+            lookup.assert_called_once()
+            create.assert_not_called()
+            answer = next(data["answer"] for event, data in events if event == "done")
+            assert "자료에서 확인하기 어렵습니다" in answer and "129" in answer
+            assert [data["text"] for event, data in events if event == "delta"] == [answer]
 
         # (d) 음성·TTS 라우터 및 설정 모듈 로드 스모크 확인
         from app.api.tts import router as tts_router
