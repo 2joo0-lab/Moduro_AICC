@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import logging
 from collections.abc import AsyncGenerator, Callable, Sequence
-from contextlib import aclosing
+from contextlib import aclosing, nullcontext
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from app.agents import CounselGraph, TurnContext, initial_state
 from app.core.models import make_model
 from app.guardrails import GuardrailError
+from app.rag.debug import SearchTrace
 from app.schemas.agent import AskResponse, Validation
 from app.schemas.call_state import CallState
 from app.schemas.intent import WelfareSlots
@@ -94,6 +95,11 @@ class AgentService:
 
         final_event: dict[str, Any] | None = None
         ack_text: str | None = None
+        trace = (
+            SearchTrace(request_id, include_payloads=True)
+            if self.settings.rag_search_debug and self.settings.rag_search_debug_payloads
+            else None
+        )
         try:
             stream = self._compiled_graph.astream(
                 initial_state(),
@@ -101,7 +107,11 @@ class AgentService:
                 stream_mode="custom",
             )
             async with aclosing(stream) as events:
-                async for event in events:
+                while True:
+                    with trace.capture() if trace else nullcontext():
+                        event = await anext(events, None)
+                    if event is None:
+                        break
                     if event["type"] == "ack":
                         ack_text = event["text"]
                         yield sse_event("ack", {"text": event["text"], "kind": event["kind"]})
@@ -119,6 +129,9 @@ class AgentService:
             logger.warning("채팅 스트림 오류 diagnostic=%s", safe_diagnostic(error))
             yield sse_event("error", error.envelope())
             return
+        finally:
+            if trace:
+                trace.finish()
 
         if final_event is None:
             yield sse_event("error", ServiceError("INTERNAL_ERROR", "internal_error").envelope())
