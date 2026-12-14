@@ -827,6 +827,7 @@ def test_v23_langgraph_agents_and_json_policies() -> None:
             return [{
                 "serv_id": "WLF00001164", "serv_nm": "기초연금",
                 "summary": "만 65세 이상 소득인정액 기준 지원", "retrieval": "hybrid",
+                "url": "https://example.com/policies/WLF00001164",
             }]
 
         def format_welfare_context(self, hits):
@@ -914,7 +915,10 @@ def test_v23_langgraph_agents_and_json_policies() -> None:
             ack_agent=ack_ok,  # type: ignore[arg-type]
         )
         cs_ok = CallState(already_told=["에너지바우처"])
-        with patch("app.agents.answer_node.create_agent", side_effect=_fake_create_agent):
+        with (
+            patch("app.agents.answer_node.create_agent", side_effect=_fake_create_agent),
+            patch("app.agents.output_node.logger") as output_logger,
+        ):
             ev_ok = _parse_sse([
                 ev async for ev in svc_ok.ask(
                     "내 집이 1억이고 연금 40만 원인데 기초연금 자격 기준 알려줘",
@@ -926,6 +930,14 @@ def test_v23_langgraph_agents_and_json_policies() -> None:
         ack_events = [d for t, d in ev_ok if t == "ack"]
         assert len(ack_events) == 1 and ack_events[0]["text"] == "네, 바로 확인해 드릴게요."
         assert rag_ok.calls == 1
+        done_trace = next(
+            call.args[1] for call in output_logger.info.call_args_list if call.args[0] == "turn_trace_done %s"
+        )
+        assert done_trace["policy_ids"] == ["WLF00001164"]
+        assert done_trace["policies"] == [{
+            "serv_id": "WLF00001164", "serv_nm": "기초연금",
+            "url": "https://example.com/policies/WLF00001164",
+        }]
         assert "<call_state_summary>" in str(captured["system_prompt"])
         assert "already_told(중복낭독금지)=에너지바우처" in str(captured["system_prompt"])
         assert "기초연금" in str(captured["system_prompt"])
