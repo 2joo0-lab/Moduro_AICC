@@ -871,8 +871,18 @@ def test_v23_langgraph_agents_and_json_policies() -> None:
         assert rag_clarify.calls == 0
         assert "어느 지역" in [d for t, d in ev_clarify if t == "done"][-1]["answer"]
 
-        # (c) 정상 복지 질의: rag 1회 호출 + P8 2계층 기억(<call_state_summary>, 개인액수 미치환) + P9 1회 재생성
+        class _FakeAck:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def respond(self, _user_text: str, _history=()):
+                from app.services.ack_agent import Ack
+                self.calls += 1
+                return Ack("wait", "네, 바로 확인해 드릴게요.", "rule", 1.0)
+
+        # (c) 정상 복지 질의: P6 ack_node + rag 1회 호출 + P8 2계층 기억(<call_state_summary>, 개인액수 미치환) + P9 1회 재생성
         rag_ok = _FakeRag()
+        ack_ok = _FakeAck()
         llm_ok = _FakeLLM(
             "기초연금은 만 65세 이상 소득인정액 기준을 충족하는 분께 지원됩니다. 정확한 확인은 129로 문의해 주세요. 번호는 129입니다."
         )
@@ -898,6 +908,7 @@ def test_v23_langgraph_agents_and_json_policies() -> None:
                     slots=WelfareSlots(service_name="기초연금"),
                 )
             ),
+            ack_agent=ack_ok,  # type: ignore[arg-type]
         )
         cs_ok = CallState(already_told=["에너지바우처"])
         with patch("app.agents.answer_node.create_agent", side_effect=_fake_create_agent):
@@ -908,6 +919,9 @@ def test_v23_langgraph_agents_and_json_policies() -> None:
                 )
             ])
 
+        assert ack_ok.calls == 1 and cs_ok.last_filler_id == "ack:wait"
+        ack_events = [d for t, d in ev_ok if t == "ack"]
+        assert len(ack_events) == 1 and ack_events[0]["text"] == "네, 바로 확인해 드릴게요."
         assert rag_ok.calls == 1
         assert "<call_state_summary>" in str(captured["system_prompt"])
         assert "already_told(중복낭독금지)=에너지바우처" in str(captured["system_prompt"])
@@ -916,9 +930,17 @@ def test_v23_langgraph_agents_and_json_policies() -> None:
         assert "1억" in user_payload_msg and "[개인소득/재산]" not in user_payload_msg
         assert llm_ok.retry_calls == 1
         done_payload = [d for t, d in ev_ok if t == "done"][-1]
+        assert done_payload["ack"] == "네, 바로 확인해 드릴게요."
         assert "무조건 받으실 수 있습니다" not in done_payload["answer"]
         assert "129" in done_payload["answer"]
         assert cs_ok.last_assistant_reply == done_payload["answer"]
+
+        # (d) 음성·TTS 라우터 및 설정 모듈 로드 스모크 확인
+        from app.api.tts import router as tts_router
+        from app.api.voice import router as voice_router
+        from app.core.settings import load_voice_settings
+        assert tts_router.routes and voice_router.routes
+        assert load_voice_settings().ack_timeout_seconds > 0
 
     asyncio.run(run_graph_checks())
 
