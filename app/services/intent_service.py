@@ -33,6 +33,7 @@ from app.schemas.intent import (
     IntentAnalysisResult,
     UnifiedLLMOutput,
     WelfareSlots,
+    birth_year_age,
     detect_ambiguous_region,
     detect_invalid_region,
     extract_all_services_rule,
@@ -484,6 +485,11 @@ class IntentService:
             final_slots = merge_slots(base, parsed.slots, rule_slots, topic_changed=topic_changed)
         else:
             final_slots = merge_slots(prev_slots, parsed.slots, rule_slots, topic_changed=topic_changed)
+
+        if parsed.intent not in NON_SEARCH_INTENTS and birth_year_age(cleaned_text):
+            final_slots = final_slots.model_copy(update={
+                "age": None, "age_band": rule_slots.age_band, "life_cycle": rule_slots.life_cycle,
+            })
 
         needs_followup = parsed.needs_followup
         missing_slots = self._filter_unresolved_missing(parsed.missing_slots, final_slots, slot_states)
