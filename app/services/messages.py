@@ -186,7 +186,7 @@ class MessageService:
         )) as events:
             async for event in events:
                 name, _, payload = event.partition('\ndata: ')
-                if name == 'event: delta' and emit is not None:
+                if name in ('event: ack', 'event: delta') and emit is not None:
                     emit(event)
                 if name == 'event: done':
                     response = AskResponse.model_validate_json(payload)

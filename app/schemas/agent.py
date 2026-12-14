@@ -21,3 +21,5 @@ class AskResponse(Contract):
     answer: str
     validation: Validation
     latency_ms: float
+    # answer 앞부분으로 먼저 전송된 선응답(공감·양해·사과·인사). 클라이언트는 이미 재생한 부분을 건너뛴다.
+    ack: str | None = None
