@@ -84,7 +84,9 @@ class HybridWelfareSearch:
             reranker = self.reranker
         return reranker.score(query, bodies)
 
-    def search(self, slots: WelfareSlots, *, query: str, limit: int) -> list[dict] | None:
+    def search(
+        self, slots: WelfareSlots, *, query: str, limit: int, expansions: tuple[str, ...] = (),
+    ) -> list[dict] | None:
         model = self.model
         with search_stage("search_index_check") as result, self.db.read() as conn:
             if not conn.scalar(TABLE_AVAILABLE, {"table": TABLE}):
@@ -126,62 +128,71 @@ class HybridWelfareSearch:
         canonical_query = query.strip()
         if not canonical_query:
             canonical_query = " ".join(part for part in (program, *slots.query_keywords) if part)
-        vector_query = f"{program} {canonical_query}".strip() if program not in canonical_query else canonical_query
-        tokens = re.findall(r"[0-9A-Za-z가-힣]{2,}", " ".join([program, canonical_query, *slots.query_keywords]))
-        terms = list(dict.fromkeys(term for term in tokens if term not in SEARCH_STOPWORDS))[:12]
-        params["terms"] = " ".join(terms)
-        record("prepare_hybrid_query", "completed", token_count=len(terms), has_vector_query=bool(vector_query))
+        variants = list(dict.fromkeys((canonical_query, *(value.strip() for value in expansions if value.strip()))))[:3]
+        canonical_ids: set[int] = set()
+        for query_index, search_query in enumerate(variants):
+            vector_query = f"{program} {search_query}".strip() if program not in search_query else search_query
+            tokens = re.findall(r"[0-9A-Za-z가-힣]{2,}", " ".join([program, search_query, *slots.query_keywords]))
+            terms = list(dict.fromkeys(term for term in tokens if term not in SEARCH_STOPWORDS))[:12]
+            query_params = {**params, "terms": " ".join(terms)}
+            record(
+                "prepare_hybrid_query", "completed", query_index=query_index,
+                token_count=len(terms), has_vector_query=bool(vector_query),
+            )
 
-        if dimensions and vector_query:
-            try:
-                with search_stage("query_embedding", model=model) as result:
-                    vector = self._embed_query(vector_query)
-                    if len(vector) != dimensions:
-                        raise ValueError("Welfare embedding dimensions changed. Rebuild the search index.")
-                    params["query_vector"] = vector
-                    result["dimensions"] = len(vector)
-            except (ImportError, OSError, RuntimeError, ValueError):
-                # BM25 remains available even when the local model cannot run.
-                pass
+            if dimensions and vector_query:
+                try:
+                    with search_stage("query_embedding", model=model, query_index=query_index) as result:
+                        vector = self._embed_query(vector_query)
+                        if len(vector) != dimensions:
+                            raise ValueError("Welfare embedding dimensions changed. Rebuild the search index.")
+                        query_params["query_vector"] = vector
+                        result["dimensions"] = len(vector)
+                except (ImportError, OSError, RuntimeError, ValueError):
+                    # BM25 remains available even when the local model cannot run.
+                    pass
 
-        channels = (
-            ("bm25", BM25_SEARCH, bm25_available and bool(terms)),
-            ("vector", VECTOR_SEARCH, "query_vector" in params),
-        )
-        for channel, statement, enabled in channels:
-            if not enabled:
-                record(f"{channel}_search", "skipped", reason="index_or_query_unavailable")
-                continue
-            try:
-                with search_stage(f"{channel}_search", limit=candidate_limit) as result:
-                    with self.db.read() as conn:
+            channels = (
+                ("bm25", BM25_SEARCH, bm25_available and bool(terms)),
+                ("vector", VECTOR_SEARCH, "query_vector" in query_params),
+            )
+            for channel, statement, enabled in channels:
+                if not enabled:
+                    record(f"{channel}_search", "skipped", query_index=query_index, reason="index_or_query_unavailable")
+                    continue
+                try:
+                    with search_stage(f"{channel}_search", query_index=query_index, limit=candidate_limit) as result:
+                        with self.db.read() as conn:
+                            if channel == "vector":
+                                conn.execute(text("SET LOCAL hnsw.iterative_scan = 'strict_order'"))
+                                conn.execute(text("SET LOCAL enable_sort = off"))
+                            rows = conn.execute(statement, query_params).all()
+
+                        candidates = []
+                        ranks = best_ranks[channel]
+                        rank = 0
+                        for row in rows:
+                            candidate = {"serv_id": row.payload["serv_id"], "serv_nm": row.payload["serv_nm"]}
+                            if channel == "vector":
+                                similarity = 1 - row.distance
+                                candidate.update(similarity=similarity, accepted=similarity >= MIN_COSINE_SIMILARITY)
+                            else:
+                                candidate["score"] = row.score
+                            candidates.append(candidate)
+                            if candidate.get("accepted", True):
+                                rank += 1
+                                ranks[row.id] = min(rank, ranks.get(row.id, rank))
+                                if query_index == 0:
+                                    canonical_ids.add(row.id)
+                                documents[row.id] = row.payload
+                                bodies[row.id] = row.body
+                        result["candidates"] = candidates
                         if channel == "vector":
-                            conn.execute(text("SET LOCAL hnsw.iterative_scan = 'strict_order'"))
-                            conn.execute(text("SET LOCAL enable_sort = off"))
-                        rows = conn.execute(statement, params).all()
-
-                    candidates = []
-                    ranks = best_ranks[channel]
-                    for row in rows:
-                        candidate = {"serv_id": row.payload["serv_id"], "serv_nm": row.payload["serv_nm"]}
-                        if channel == "vector":
-                            similarity = 1 - row.distance
-                            candidate.update(similarity=similarity, accepted=similarity >= MIN_COSINE_SIMILARITY)
-                        else:
-                            candidate["score"] = row.score
-                        candidates.append(candidate)
-                        if candidate.get("accepted", True):
-                            ranks[row.id] = len(ranks) + 1
-                            documents[row.id] = row.payload
-                            bodies[row.id] = row.body
-                    result["candidates"] = candidates
-                    if channel == "vector":
-                        result["min_similarity"] = MIN_COSINE_SIMILARITY
-            except ServiceError as exc:
-                channel_errors.append(exc)
-                continue
-            executed.add(channel)
-
+                            result["min_similarity"] = MIN_COSINE_SIMILARITY
+                except ServiceError as exc:
+                    channel_errors.append(exc)
+                    continue
+                executed.add(channel)
         if not executed:
             if channel_errors:
                 raise channel_errors[0]
@@ -208,12 +219,12 @@ class HybridWelfareSearch:
         matching_ids = [doc_id for doc_id in documents if matched[doc_id]]
         eligible = matching_ids or list(documents)
         ranked = sorted(eligible, key=lambda doc_id: (
-            -matched[doc_id], -scores[doc_id], doc_id,
+            -matched[doc_id], -scores[doc_id], doc_id not in canonical_ids, doc_id,
         ))
         record("rank_fusion", "completed", method="rrf", channels=sorted(executed), k=60, ranked=[
             {"serv_id": documents[doc_id]["serv_id"], "score": scores[doc_id],
              "bm25_rank": best_ranks["bm25"].get(doc_id), "vector_rank": best_ranks["vector"].get(doc_id),
-             "program_match": matched[doc_id]}
+             "program_match": matched[doc_id], "in_canonical_query": doc_id in canonical_ids}
             for doc_id in ranked
         ])
 
