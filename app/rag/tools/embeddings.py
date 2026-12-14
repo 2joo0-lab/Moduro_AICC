@@ -3,7 +3,7 @@ from threading import Lock
 
 import torch
 from torch.nn.functional import normalize
-from transformers import AutoModel, AutoTokenizer
+from transformers import AutoModel, AutoModelForSequenceClassification, AutoTokenizer
 
 
 def resolve_device(requested: str) -> str:
@@ -56,3 +56,36 @@ class Embeddings:
         if not torch.isfinite(vectors).all() or not vectors.any(dim=1).all():
             raise RuntimeError("Model returned invalid welfare search embeddings")
         return vectors.cpu().tolist()
+
+
+class Reranker:
+    def __init__(self, model: str, device: str, batch_size: int, max_length: int) -> None:
+        self.model = model
+        self.device = device
+        self.load_lock = Lock()
+        self.batch_size = batch_size
+        self.max_length = max_length
+
+    @cached_property
+    def encoder(self):
+        return (
+            AutoTokenizer.from_pretrained(self.model),
+            AutoModelForSequenceClassification.from_pretrained(self.model).to(self.device).eval(),
+        )
+
+    @torch.inference_mode()
+    def score(self, query: str, documents: list[str]) -> list[float]:
+        with self.load_lock:
+            tokenizer, model = self.encoder
+        scores = []
+        for start in range(0, len(documents), self.batch_size):
+            batch = documents[start:start + self.batch_size]
+            inputs = tokenizer(
+                [query] * len(batch), batch, padding=True, truncation=True,
+                max_length=min(self.max_length, tokenizer.model_max_length), return_tensors='pt',
+            ).to(self.device)
+            logits = model(**inputs).logits
+            if logits.shape != (len(batch), 1) or not torch.isfinite(logits).all():
+                raise RuntimeError("Reranker must return one finite relevance score per document")
+            scores.extend(logits[:, 0].cpu().tolist())
+        return scores
