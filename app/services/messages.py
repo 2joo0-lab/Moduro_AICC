@@ -11,7 +11,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.schemas.agent import AskResponse
 from app.schemas.call_state import CallState
-from app.schemas.intent import extract_slots_rule, merge_slots
+from app.schemas.intent import extract_slots_rule, merge_slots, starts_new_search_topic
 from app.schemas.messages import MessageGenerationResponse, MessageResponse, MessageStatus
 from app.services.chat import sse_event
 from app.services.errors import ServiceError, llm_error, safe_diagnostic
@@ -48,7 +48,8 @@ class MessageService:
             seeded = None
             for role, text in history:
                 if role == 'user' and text:
-                    seeded = merge_slots(seeded, extract_slots_rule(text))
+                    current = extract_slots_rule(text)
+                    seeded = merge_slots(seeded, current, topic_changed=starts_new_search_topic(text, seeded, current))
             if seeded is not None:
                 state.sync_slot_states(seeded, source='inferred')
             self._call_states[conversation_id] = state
