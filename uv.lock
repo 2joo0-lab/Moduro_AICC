@@ -254,6 +254,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "fastapi" },
+    { name = "jinja2" },
     { name = "langchain" },
     { name = "langchain-ollama" },
     { name = "psycopg", extra = ["binary"] },
@@ -278,6 +279,7 @@ voice = [
 [package.metadata]
 requires-dist = [
     { name = "fastapi" },
+    { name = "jinja2", specifier = ">=3.1.6" },
     { name = "langchain", specifier = ">=1.5.2" },
     { name = "langchain-ollama" },
     { name = "numpy", marker = "extra == 'voice'", specifier = ">=2.0" },
