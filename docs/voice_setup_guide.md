@@ -136,7 +136,8 @@ TTS_CFG_VALUE=2.2           # 발음 안정도 (기본 2.2)
 ```powershell
 uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
-- `app/` 내부에 데모 UI가 없으므로 순수 백엔드 API(`/api/v1/*`, `/voice`, `/tts`, `/health`)만 깔끔하게 제공됩니다.
+- `http://127.0.0.1:8000/`에서 정적 상담 화면을 엽니다. 통화 모드는 브라우저에서 발화 종료를 감지한 뒤 `POST /transcribe`로 16 kHz 모노 WAV를 전사하고, `/chat`의 NDJSON과 `/tts`의 PCM으로 자막과 음성을 재생합니다.
+- `ENABLE_STT_WARMUP=true`와 `ENABLE_TTS_WARMUP=true`로 모델을 백그라운드에서 예열할 수 있습니다. TTS 예열은 통화 인사말도 캐시합니다.
 
 ### 6-2. 브라우저 음성·채팅 통합 테스트 실행 (`tests/voice_demo`)
 `app/` 코드를 건드리지 않고 실제 `/api/v1/sessions` → `/api/v1/conversations` → `/api/v1/conversations/{id}/messages`(SSE `ack`/`delta`/`done`) + `/voice` + `/tts` 흐름을 브라우저에서 테스트할 때 사용합니다.
