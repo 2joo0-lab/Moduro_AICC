@@ -1,0 +1,245 @@
+from __future__ import annotations
+
+import re
+from collections import defaultdict
+from threading import Lock
+from typing import TYPE_CHECKING
+
+from sqlalchemy import text
+
+from app.rag.debug import record, search_stage
+from app.services.errors import ServiceError
+from app.services.welfares import DB_SIDO_ALIAS, GWANGJU_DISTRICTS, SEARCH_STOPWORDS
+
+if TYPE_CHECKING:
+    from app.core.settings import Settings
+    from app.db.connection import Database
+    from app.rag.tools.embeddings import Embeddings, Reranker
+    from app.schemas.intent import WelfareSlots
+
+TABLE = "public.welfare_search_documents"
+SCOPE = """
+    (source = 'central' OR (
+        :regional AND source = 'regional'
+        AND sido = :sido AND sigungu IN (:sigungu, '')
+    ))
+"""
+VECTOR_SEARCH = text(f"""
+    SELECT id, payload, body, (embedding <=> CAST(:query_vector AS vector)) AS distance
+    FROM {TABLE}
+    WHERE embedding_model = :model AND embedding IS NOT NULL AND {SCOPE}
+    ORDER BY embedding <=> CAST(:query_vector AS vector)
+    LIMIT :candidates
+""")
+BM25_SEARCH = text(f"""
+    SELECT id, payload, body, pdb.score(id) AS score
+    FROM {TABLE}
+    WHERE (title ||| :terms OR body ||| :terms) AND {SCOPE}
+    ORDER BY pdb.score(id) DESC, id
+    LIMIT :candidates
+""")
+BM25_AVAILABLE = text("SELECT to_regclass('public.welfare_search_bm25') IS NOT NULL")
+CORPUS_DIMENSIONS = text(f"""
+    SELECT vector_dims(embedding) FROM {TABLE}
+    WHERE embedding_model = :model AND embedding IS NOT NULL LIMIT 1
+""")
+PROVINCES_FOR_DISTRICT = text(f"""
+    SELECT DISTINCT sido FROM {TABLE}
+    WHERE source = 'regional' AND sigungu = :district AND sido <> ''
+    LIMIT 2
+""")
+MIN_COSINE_SIMILARITY = 0.45
+TABLE_AVAILABLE = text("SELECT to_regclass(:table) IS NOT NULL")
+
+
+class HybridWelfareSearch:
+    def __init__(self, db: Database, settings: Settings) -> None:
+        self.db = db
+        self.settings = settings
+        self.use_bm25 = settings.rag_search_mode in ("hybrid", "bm25")
+        self.model = settings.embedding_model if settings.rag_search_mode in ("hybrid", "embedding") else ""
+        self.embeddings: Embeddings | None = None
+        self.reranker: Reranker | None = None
+        self.model_lock = Lock()
+
+    def _embed_query(self, query: str) -> list[float]:
+        with self.model_lock:
+            if self.embeddings is None:
+                from app.rag.tools.embeddings import Embeddings, resolve_device
+
+                self.embeddings = Embeddings(self.model, resolve_device("auto"))
+            embeddings = self.embeddings
+        vector, = embeddings.embed([query], query=True)
+        return vector
+
+    def _rerank(self, query: str, bodies: list[str]) -> list[float]:
+        with self.model_lock:
+            if self.reranker is None:
+                from app.rag.tools.embeddings import Reranker, resolve_device
+
+                self.reranker = Reranker(
+                    self.settings.reranker_model, resolve_device("auto"),
+                    self.settings.rerank_batch_size, self.settings.rerank_max_length,
+                )
+            reranker = self.reranker
+        return reranker.score(query, bodies)
+
+    def search(self, slots: WelfareSlots, *, query: str, limit: int) -> list[dict] | None:
+        model = self.model
+        with search_stage("search_index_check") as result, self.db.read() as conn:
+            if not conn.scalar(TABLE_AVAILABLE, {"table": TABLE}):
+                record("search_fallback", "completed", reason="corpus_unavailable")
+                return None
+
+            bm25_available = self.use_bm25 and conn.scalar(BM25_AVAILABLE)
+            dimensions = conn.scalar(CORPUS_DIMENSIONS, {"model": model}) if model else None
+            result.update(bm25_available=bool(bm25_available), vector_dimensions=dimensions)
+            if not bm25_available and not dimensions:
+                record("search_fallback", "completed", reason="index_unavailable")
+                return None
+
+            province = DB_SIDO_ALIAS.get(slots.region_sido or "", slots.region_sido or "")
+            district = slots.region_sigungu or ""
+            if district and not province:
+                matches = conn.execute(PROVINCES_FOR_DISTRICT, {"district": district}).scalars().all()
+                if len(matches) == 1:
+                    province = matches[0]
+            regional = bool(province and district)
+            if slots.region_sido == "전라남도" and district in GWANGJU_DISTRICTS:
+                regional = False
+            if slots.region_sido == "광주광역시" and district not in GWANGJU_DISTRICTS:
+                regional = False
+
+        program = slots.service_name or ""
+        candidate_limit = max(24, limit * 8)
+        params = {
+            "regional": regional, "sido": province, "sigungu": district,
+            "model": model, "candidates": candidate_limit,
+        }
+        record("search_scope", "completed", has_province=bool(province), has_district=bool(district), regional=regional)
+
+        best_ranks: dict[str, dict[int, int]] = {"bm25": {}, "vector": {}}
+        documents: dict[int, dict] = {}
+        bodies: dict[int, str] = {}
+        executed: set[str] = set()
+        channel_errors: list[ServiceError] = []
+        canonical_query = query.strip()
+        if not canonical_query:
+            canonical_query = " ".join(part for part in (program, *slots.query_keywords) if part)
+        vector_query = f"{program} {canonical_query}".strip() if program not in canonical_query else canonical_query
+        tokens = re.findall(r"[0-9A-Za-z가-힣]{2,}", " ".join([program, canonical_query, *slots.query_keywords]))
+        terms = list(dict.fromkeys(term for term in tokens if term not in SEARCH_STOPWORDS))[:12]
+        params["terms"] = " ".join(terms)
+        record("prepare_hybrid_query", "completed", token_count=len(terms), has_vector_query=bool(vector_query))
+
+        if dimensions and vector_query:
+            try:
+                with search_stage("query_embedding", model=model) as result:
+                    vector = self._embed_query(vector_query)
+                    if len(vector) != dimensions:
+                        raise ValueError("Welfare embedding dimensions changed. Rebuild the search index.")
+                    params["query_vector"] = vector
+                    result["dimensions"] = len(vector)
+            except (ImportError, OSError, RuntimeError, ValueError):
+                # BM25 remains available even when the local model cannot run.
+                pass
+
+        channels = (
+            ("bm25", BM25_SEARCH, bm25_available and bool(terms)),
+            ("vector", VECTOR_SEARCH, "query_vector" in params),
+        )
+        for channel, statement, enabled in channels:
+            if not enabled:
+                record(f"{channel}_search", "skipped", reason="index_or_query_unavailable")
+                continue
+            try:
+                with search_stage(f"{channel}_search", limit=candidate_limit) as result:
+                    with self.db.read() as conn:
+                        if channel == "vector":
+                            conn.execute(text("SET LOCAL hnsw.iterative_scan = 'strict_order'"))
+                            conn.execute(text("SET LOCAL enable_sort = off"))
+                        rows = conn.execute(statement, params).all()
+
+                    candidates = []
+                    ranks = best_ranks[channel]
+                    for row in rows:
+                        candidate = {"serv_id": row.payload["serv_id"], "serv_nm": row.payload["serv_nm"]}
+                        if channel == "vector":
+                            similarity = 1 - row.distance
+                            candidate.update(similarity=similarity, accepted=similarity >= MIN_COSINE_SIMILARITY)
+                        else:
+                            candidate["score"] = row.score
+                        candidates.append(candidate)
+                        if candidate.get("accepted", True):
+                            ranks[row.id] = len(ranks) + 1
+                            documents[row.id] = row.payload
+                            bodies[row.id] = row.body
+                    result["candidates"] = candidates
+                    if channel == "vector":
+                        result["min_similarity"] = MIN_COSINE_SIMILARITY
+            except ServiceError as exc:
+                channel_errors.append(exc)
+                continue
+            executed.add(channel)
+
+        if not executed:
+            if channel_errors:
+                raise channel_errors[0]
+            record("search_fallback", "completed", reason="no_search_channel")
+            return None
+        scores: defaultdict[int, float] = defaultdict(float)
+        for ranks in best_ranks.values():
+            for doc_id, rank in ranks.items():
+                scores[doc_id] += 1 / (60 + rank)
+
+        program_terms = [
+            re.sub(r"[^0-9a-z가-힣]+", "", part.lower())
+            for part in re.split(r"[·/]", program)
+        ]
+        program_terms = [term for term in program_terms if len(term) >= 2]
+        matched = {}
+        for doc_id, document in documents.items():
+            title = re.sub(r"[^0-9a-z가-힣]+", "", document["serv_nm"].lower())
+            matched[doc_id] = max(
+                (2 if title == term else int(term in title) for term in program_terms),
+                default=0,
+            )
+
+        matching_ids = [doc_id for doc_id in documents if matched[doc_id]]
+        eligible = matching_ids or list(documents)
+        ranked = sorted(eligible, key=lambda doc_id: (
+            -matched[doc_id], -scores[doc_id], doc_id,
+        ))
+        record("rank_fusion", "completed", method="rrf", channels=sorted(executed), k=60, ranked=[
+            {"serv_id": documents[doc_id]["serv_id"], "score": scores[doc_id],
+             "bm25_rank": best_ranks["bm25"].get(doc_id), "vector_rank": best_ranks["vector"].get(doc_id),
+             "program_match": matched[doc_id]}
+            for doc_id in ranked
+        ])
+
+        if self.settings.reranker_model and canonical_query and ranked:
+            try:
+                with search_stage("rerank", model=self.settings.reranker_model) as result:
+                    candidates = ranked[:24]
+                    relevance = dict(zip(
+                        candidates, self._rerank(canonical_query, [bodies[doc_id] for doc_id in candidates]),
+                        strict=True,
+                    ))
+                    ranked = sorted(candidates, key=lambda doc_id: (-matched[doc_id], -relevance[doc_id]))
+                    result["ranked"] = [
+                        {"serv_id": documents[doc_id]["serv_id"], "score": relevance[doc_id]}
+                        for doc_id in ranked
+                    ]
+            except (ImportError, OSError, RuntimeError, ValueError):
+                # Keep the RRF order when the optional model is unavailable.
+                pass
+        else:
+            record("rerank", "skipped", reason="model_or_candidates_unavailable")
+
+        selected = ranked[:limit]
+        if matching_ids:
+            # 한 제도군에서 중앙 기준과 지역 추가 지원이 함께 검색된 경우 중앙이 먼저다.
+            selected.sort(key=lambda doc_id: documents[doc_id]["source"] != "중앙부처")
+        method = "hybrid" if len(executed) == 2 else next(iter(executed))
+        record("hybrid_selection", "completed", selected=[documents[doc_id]["serv_id"] for doc_id in selected])
+        return [{**documents[doc_id], "retrieval": method} for doc_id in selected]

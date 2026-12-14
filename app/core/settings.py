@@ -85,6 +85,12 @@ class Settings:
     llm_timeout_seconds: float = 30
     db_timeout_ms: int = 10000
     voice: VoiceSettings = field(default_factory=VoiceSettings)
+    embedding_model: str = ''
+    rag_search_debug: bool = False
+    rag_search_mode: str = 'hybrid'
+    reranker_model: str = ''
+    rerank_batch_size: int = 2
+    rerank_max_length: int = 512
 
     @property
     def llm_configured(self) -> bool:
@@ -103,7 +109,11 @@ class Settings:
             or not 1 <= self.max_tool_calls <= 12
             or not 2 <= self.max_model_calls <= 40
             or not 1 <= self.llm_timeout_seconds <= 120
-            or not 1000 <= self.db_timeout_ms <= 60000):
+            or not 1000 <= self.db_timeout_ms <= 60000
+            or self.rag_search_mode not in ('hybrid', 'bm25', 'embedding', 'none')
+            or not 1 <= self.rerank_batch_size <= 64
+            or not 4 <= self.rerank_max_length <= 4096
+            or (self.rag_search_mode == 'embedding' and not self.embedding_model)):
             raise ServiceError('CONFIG_INVALID')
         self.voice.validate()
         return self
@@ -127,6 +137,12 @@ def load_settings() -> Settings:
             llm_timeout_seconds=float(os.getenv('LLM_TIMEOUT_SECONDS', '30')),
             db_timeout_ms=int(os.getenv('DB_TIMEOUT_MS', '10000')),
             voice=load_voice_settings(),
+            embedding_model=os.getenv('EMBEDDING_MODEL', '').strip(),
+            rag_search_debug=os.getenv('RAG_SEARCH_DEBUG', 'false').strip().lower() == 'true',
+            rag_search_mode=os.getenv('RAG_SEARCH_MODE', 'hybrid').strip().lower(),
+            reranker_model=os.getenv('RERANKER_MODEL', '').strip(),
+            rerank_batch_size=int(os.getenv('RERANK_BATCH_SIZE', '2')),
+            rerank_max_length=int(os.getenv('RERANK_MAX_LENGTH', '512')),
         ).validate()
     except (ValueError, TypeError):
         raise ServiceError('CONFIG_INVALID') from None

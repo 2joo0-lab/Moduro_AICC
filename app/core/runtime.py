@@ -8,6 +8,7 @@ from app.db.connection import Database
 from app.db.repository import Repository
 from app.core.models import make_model
 from app.core.preflight import HealthStatus, preflight
+from app.rag.tools.hybrid import HybridWelfareSearch
 from app.repositories.welfares import WelfareRepository
 from app.services.intent_service import IntentService
 from app.services.sessions import SessionService, WriteScope as SessionWriteScope
@@ -42,7 +43,15 @@ class Runtime:
         self.welfares = (
             None
             if self.db is None
-            else WelfareService(WelfareRepository(self.db), self.settings)
+            else WelfareService(
+                WelfareRepository(self.db),
+                self.settings,
+                hybrid=(
+                    HybridWelfareSearch(self.db, self.settings)
+                    if self.settings.rag_search_mode != 'none'
+                    else None
+                ),
+            )
         )
 
         self.agent = AgentService(

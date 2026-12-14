@@ -32,6 +32,7 @@ class CounselState(TypedDict, total=False):
     ack_text: str | None
     db_hits: list[dict[str, Any]]
     allowed_source_ids: set[str] | None
+    retrieval_failure: str
 
     # P8 생성 · P9 출력 검수 결과
     effective_system_prompt: str

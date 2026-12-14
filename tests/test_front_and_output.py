@@ -824,7 +824,11 @@ def test_v23_langgraph_agents_and_json_policies() -> None:
 
         def search_welfare(self, slots, *, query: str, limit: int = 3):
             self.calls += 1
-            return [{"serv_id": "WLF00001164", "serv_nm": "기초연금", "summary": "만 65세 이상 소득인정액 기준 지원"}]
+            return [{
+                "serv_id": "WLF00001164", "serv_nm": "기초연금",
+                "summary": "만 65세 이상 소득인정액 기준 지원", "retrieval": "hybrid",
+                "url": "https://example.com/policies/WLF00001164",
+            }]
 
         def format_welfare_context(self, hits):
             return "[복지서비스 검색 결과]\n- 기초연금: 만 65세 이상 소득인정액 기준 지원"
@@ -911,7 +915,10 @@ def test_v23_langgraph_agents_and_json_policies() -> None:
             ack_agent=ack_ok,  # type: ignore[arg-type]
         )
         cs_ok = CallState(already_told=["에너지바우처"])
-        with patch("app.agents.answer_node.create_agent", side_effect=_fake_create_agent):
+        with (
+            patch("app.agents.answer_node.create_agent", side_effect=_fake_create_agent),
+            patch("app.agents.output_node.logger") as output_logger,
+        ):
             ev_ok = _parse_sse([
                 ev async for ev in svc_ok.ask(
                     "내 집이 1억이고 연금 40만 원인데 기초연금 자격 기준 알려줘",
@@ -923,6 +930,14 @@ def test_v23_langgraph_agents_and_json_policies() -> None:
         ack_events = [d for t, d in ev_ok if t == "ack"]
         assert len(ack_events) == 1 and ack_events[0]["text"] == "네, 바로 확인해 드릴게요."
         assert rag_ok.calls == 1
+        done_trace = next(
+            call.args[1] for call in output_logger.info.call_args_list if call.args[0] == "turn_trace_done %s"
+        )
+        assert done_trace["policy_ids"] == ["WLF00001164"]
+        assert done_trace["policies"] == [{
+            "serv_id": "WLF00001164", "serv_nm": "기초연금",
+            "url": "https://example.com/policies/WLF00001164",
+        }]
         assert "<call_state_summary>" in str(captured["system_prompt"])
         assert "already_told(중복낭독금지)=에너지바우처" in str(captured["system_prompt"])
         assert "기초연금" in str(captured["system_prompt"])
@@ -934,6 +949,23 @@ def test_v23_langgraph_agents_and_json_policies() -> None:
         assert "무조건 받으실 수 있습니다" not in done_payload["answer"]
         assert "129" in done_payload["answer"]
         assert cs_ok.last_assistant_reply == done_payload["answer"]
+
+        for hits in (
+            [{"serv_id": "low-score", "score": 39}],
+            [{"serv_id": "local", "source": "지자체", "retrieval": "hybrid"}],
+            RuntimeError("DB unavailable"),
+        ):
+            search = {"side_effect": hits} if isinstance(hits, Exception) else {"return_value": hits}
+            with (
+                patch.object(rag_ok, "search_welfare", **search) as lookup,
+                patch("app.agents.answer_node.create_agent") as create,
+            ):
+                events = _parse_sse([event async for event in svc_ok.ask("기초연금 기준 알려줘")])
+            lookup.assert_called_once()
+            create.assert_not_called()
+            answer = next(data["answer"] for event, data in events if event == "done")
+            assert "자료에서 확인하기 어렵습니다" in answer and "129" in answer
+            assert [data["text"] for event, data in events if event == "delta"] == [answer]
 
         # (d) 음성·TTS 라우터 및 설정 모듈 로드 스모크 확인
         from app.api.tts import router as tts_router

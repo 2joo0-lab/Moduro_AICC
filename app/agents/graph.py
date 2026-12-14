@@ -59,7 +59,7 @@ class CounselGraph:
         graph.add_node("intent", make_intent_node(self.intent_service))
         graph.add_node("router", make_router_node(self.intent_service))
         graph.add_node("ack", make_ack_node(self.ack_agent))
-        graph.add_node("rag", make_rag_node(self.rag_service))
+        graph.add_node("rag", make_rag_node(self.rag_service, debug=self.settings.rag_search_debug))
         graph.add_node("answer", make_answer_node(self.settings, self.model_factory, self.rag_service))
         graph.add_node("output", make_output_node(self.settings, self.model_factory))
 
@@ -68,7 +68,7 @@ class CounselGraph:
         graph.add_edge("intent", "router")
         graph.add_conditional_edges("router", self._after_router, ["ack", "rag", "answer", END])
         graph.add_edge("ack", "rag")
-        graph.add_edge("rag", "answer")
+        graph.add_conditional_edges("rag", self._after_rag, ["answer", "output"])
         graph.add_conditional_edges("answer", self._after_answer, ["output", END])
         graph.add_edge("output", END)
         return graph
@@ -86,6 +86,10 @@ class CounselGraph:
                 return "ack"
             return "rag"
         return "answer"
+
+    @staticmethod
+    def _after_rag(state: CounselState) -> str:
+        return "output" if state.get("retrieval_failure") else "answer"
 
     @staticmethod
     def _after_answer(state: CounselState) -> str:

@@ -20,6 +20,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+rag = [
+    "torch",
+    "transformers",
+]
 voice = [
     "numpy>=2.0",
     "silero-vad>=6.3",
@@ -35,4 +39,4 @@ build-backend = "uv_build"
 
 [tool.uv.build-backend]
 module-root = ""
-module-name = "app"
+module-name = ["app", "sql"]

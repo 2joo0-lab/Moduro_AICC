@@ -111,3 +111,51 @@ PY
 | `CONFIG_INVALID` | 선택 변수의 숫자 형식과 허용 범위를 확인합니다. |
 | 모델 호출 시 연결 오류 | Ollama가 실행 중인지, `OLLAMA_BASE_URL`의 호스트와 포트가 올바른지 확인합니다. |
 | 모델을 찾을 수 없다는 오류 | `LLM_MODEL`이 `ollama list`에 표시되는 모델 이름과 태그에 정확히 일치하는지 확인합니다. |
+
+## 복지 검색 인덱스 구축
+
+복지 원본 테이블이 있는 PostgreSQL에 `vector`(pgvector)와 `pg_search`(ParadeDB)
+확장을 설치합니다. `shared_preload_libraries`에 `pg_search`를 추가한 뒤
+PostgreSQL을 재시작합니다.
+
+`.env`의 `EMBEDDING_MODEL`에 Hugging Face 모델 ID 또는 로컬 모델 경로를 지정합니다.
+아래 명령은 `DATABASE_URL`에 지정된 DB에서 중앙·지자체 복지 데이터를 검색 문서로
+만들고, 한국어 2글자 ngram BM25와 코사인 거리 HNSW 인덱스를 구축합니다.
+
+```sh
+uv run --extra rag python scripts/reindex_welfare.py
+```
+
+`--bm25-only`를 사용하면 임베딩 모델 의존성 없이 문서와 BM25 인덱스를 갱신할 수
+있습니다. `EMBEDDING_MODEL`을 비워도 동일하게 동작합니다. `--vector-only`는
+임베딩과 HNSW 인덱스를 갱신하며, `--device`로 임베딩 장치를 지정할 수 있습니다.
+복지 원본 데이터 또는 임베딩 모델을 변경한 뒤 같은 명령을 다시 실행합니다.
+
+상담의 복지 검색은 `RAG_SEARCH_MODE=hybrid`가 기본입니다. 검색 문서가 준비되면
+BM25와 코사인 벡터 검색에서 후보를 가져오고, 각 순위에 대해 `1 / (60 + 순위)`를
+합산합니다. `RERANKER_MODEL`을 지정하면 상위 후보를 Cross-Encoder로 재채점합니다.
+`bm25`와 `embedding`은 각각 한 방식만 사용하며, `none`은 기존 키워드 검색을
+사용합니다. 선택한 검색의 인덱스를 사용할 수 없으면 기존 키워드 검색으로
+진행합니다. 벡터 검색과 리랭커에는 서버 실행 환경에도 `rag` 의존성이 필요합니다.
+벡터 검색은 색인 구축에 사용한 것과 같은 `EMBEDDING_MODEL`을 사용합니다.
+
+답변에는 서비스 ID가 있는 근거를 최대 3개 전달합니다. 기존 키워드 검색 결과는
+40점 이상이어야 하며, 지자체 결과는 상담 슬롯에 시군구가 있을 때만 전달합니다.
+최종 근거가 없으면 확인 불가 안내를 반환합니다.
+
+### RAG 검색 진단
+
+`.env`에 `RAG_SEARCH_DEBUG=true`를 설정하고 서버를 재시작합니다. 복지 검색이
+실행된 요청마다 서버 콘솔에 `rag_search` 이벤트가 출력되고,
+`.rag-debug/search-<요청 ID 해시>.json`에 같은 이벤트가 저장됩니다. 콘솔 로그와
+JSON의 `request_id`로 요청을 확인할 수 있습니다.
+기본 콘솔 로그인 `turn_trace_done`의 `policies`에는 채택한 정책의 ID(`serv_id`),
+이름(`serv_nm`), 원본 상세 URL(`url`)이 한 항목으로 표시됩니다. 원본 링크가
+비어 있으면 `url`은 `null`입니다.
+
+하이브리드 검색에서는 인덱스 확인, 질의 임베딩, BM25 점수, 코사인 유사도, RRF
+점수, 리랭킹 점수와 최종 복지 서비스 ID를 기록합니다. 기존 키워드 검색을 사용한 경우에는
+스키마 확인, 중앙·지자체 조회, 후보 정규화와 필터링, 최종 근거 선택을 기록합니다.
+최종 `select_final_evidence` 이벤트의 `policies`에는 답변에 전달된 정책명, 지역,
+지원 대상·내용, 신청 방법 등 검색 결과의 공개 정책 정보가 포함됩니다.
+질문 원문과 검색어 본문은 저장하지 않습니다.
