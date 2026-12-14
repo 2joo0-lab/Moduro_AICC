@@ -57,6 +57,7 @@ def make_intent_node(intent_service: IntentService):
             "context_rebuild_result", "completed", intent=analysis.intent,
             resolved_slots=analysis.slots.model_dump(mode="json", exclude_none=True),
             standalone_query=analysis.standalone_query, needs_followup=analysis.needs_followup,
+            missing_slots=analysis.missing_slots,
         )
         return {"analysis": analysis, "context_resolution": resolution}
 
