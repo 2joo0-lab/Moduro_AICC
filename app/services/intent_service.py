@@ -36,6 +36,7 @@ from app.schemas.intent import (
     detect_ambiguous_region,
     detect_invalid_region,
     extract_all_services_rule,
+    extract_search_topic_keywords,
     extract_slots_rule,
     is_valid_sigungu,
     load_intent_policy,
@@ -48,6 +49,7 @@ if TYPE_CHECKING:
     from app.core.settings import Settings
 
 LOCAL_REGION_REQUIRED_RE = re.compile(r"(?:지자체|우리\s*동네|시청|구청|군청|도청|지역별)")
+GENERIC_PENSION_RE = re.compile(r"(?<!\w)연금(?:은|이|을|도|만|처럼|같은)?(?!\w)")
 
 # 명확한 제어 인텐트는 LLM 호출 없이 즉시 판별하는 초고속 보조 패턴
 DIRECT_HANDOFF_RE = re.compile(
@@ -549,6 +551,16 @@ class IntentService:
                 top_slot = missing_slots[0]
                 tpl = self.policy.get("clarify_templates", {}).get(top_slot, {})
                 followup_question = tpl.get("first" if effective_clarify == 0 else "second")
+
+        if (
+            needs_followup
+            and missing_slots == ["service_name"]
+            and GENERIC_PENSION_RE.search(cleaned_text)
+            and extract_search_topic_keywords(cleaned_text) == ["연금"]
+        ):
+            pension_question = self.policy.get("clarify_templates", {}).get("pension_service_name")
+            if pension_question:
+                followup_question = pension_question
 
         pair_id = (
             f"{parsed.intent}:{final_slots.service_name}"
