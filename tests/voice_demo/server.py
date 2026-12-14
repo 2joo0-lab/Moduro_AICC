@@ -18,7 +18,7 @@ from app.main import create_app
 
 DEMO_DIR = Path(__file__).resolve().parent
 
-app = create_app()
+app = create_app(serve_static=False)
 app.mount('/demo-static', StaticFiles(directory=DEMO_DIR), name='demo-static')
 
 
