@@ -19,6 +19,8 @@ from langgraph.runtime import Runtime
 from app.agents.state import CounselState, TurnContext
 from app.guardrails import GuardrailError
 from app.rag.debug import record_payload
+from app.schemas.conversations import ConversationTopic
+from app.schemas.intent import IntentAnalysisResult, extract_search_topic_keywords
 from app.services.pipeline_router import finalize_assistant_output
 
 if TYPE_CHECKING:
@@ -33,6 +35,39 @@ P9_REGENERATE_PROMPT = (
     "개별 수급 여부를 계산하거나 단정하지 말고, 일반 기준과 확인처(주소지 주민센터 또는 보건복지상담센터 129, 번호 2회)만 담아 "
     "2~3문장(220자 이내) 구어체로 다시 작성해 주세요."
 )
+
+TOPIC_LABELS = {
+    "ask.apply": "신청 방법",
+    "ask.contact": "문의처",
+    "ask.eligibility": "지원 대상",
+    "ask.amount": "지원 금액",
+}
+
+
+def _conversation_topic(analysis: IntentAnalysisResult, hits: list[dict[str, Any]]) -> ConversationTopic | None:
+    names = list(dict.fromkeys(name for hit in hits if (name := " ".join((hit.get("serv_nm") or "").split()))))
+    if not names:
+        return None
+
+    program = (analysis.slots.service_name or "").replace(" ", "")
+    requested = next((name for name in names if program and program in name.replace(" ", "")), "")
+    keywords = extract_search_topic_keywords(analysis.cleaned_text)
+    if requested:
+        subject = requested
+    elif "수술" in keywords:
+        subject = "수술비 지원"
+    elif "의료비" in keywords:
+        subject = "의료비 지원"
+    elif len(names) == 1:
+        subject = names[0]
+    else:
+        subject = "복지제도"
+
+    purpose = TOPIC_LABELS.get(analysis.intent, "추천" if subject == "복지제도" else "상담")
+    return ConversationTopic(
+        title=f"{subject} {purpose}"[:60],
+        summary=f"{subject} {purpose}. 검색 근거: {', '.join(names)}"[:400],
+    )
 
 
 def make_output_node(
@@ -131,6 +166,10 @@ def make_output_node(
             "route": decision.route,
             "exit_code": decision.exit_code,
             "decision": decision,
+            "conversation_topic": (
+                _conversation_topic(decision.analysis, state.get("db_hits", []))
+                if final_answer.strip() and "blocked_by_output_guard" not in output_warnings else None
+            ),
         })
         return {
             "final_answer": final_answer,
