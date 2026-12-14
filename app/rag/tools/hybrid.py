@@ -163,7 +163,7 @@ class HybridWelfareSearch:
                     candidates = []
                     ranks = best_ranks[channel]
                     for row in rows:
-                        candidate = {"serv_id": row.payload["serv_id"]}
+                        candidate = {"serv_id": row.payload["serv_id"], "serv_nm": row.payload["serv_nm"]}
                         if channel == "vector":
                             similarity = 1 - row.distance
                             candidate.update(similarity=similarity, accepted=similarity >= MIN_COSINE_SIMILARITY)
