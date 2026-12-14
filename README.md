@@ -130,3 +130,15 @@ uv run --extra rag python scripts/reindex_welfare.py
 있습니다. `EMBEDDING_MODEL`을 비워도 동일하게 동작합니다. `--vector-only`는
 임베딩과 HNSW 인덱스를 갱신하며, `--device`로 임베딩 장치를 지정할 수 있습니다.
 복지 원본 데이터 또는 임베딩 모델을 변경한 뒤 같은 명령을 다시 실행합니다.
+
+### RAG 검색 진단
+
+`.env`에 `RAG_SEARCH_DEBUG=true`를 설정하고 서버를 재시작합니다. 복지 검색이
+실행된 요청마다 서버 콘솔에 `rag_search` 이벤트가 출력되고,
+`.rag-debug/search-<요청 ID 해시>.json`에 같은 이벤트가 저장됩니다. 콘솔 로그와
+JSON의 `request_id`로 요청을 확인할 수 있습니다.
+
+현재 상담 그래프의 PostgreSQL 키워드 검색에서 스키마 확인, 검색 조건 준비,
+중앙·지자체 조회, 후보 정규화와 필터링, 최종 근거 선택을 기록합니다. 단계 상태와
+소요 시간, 후보 수와 점수, 최종 복지 서비스 ID가 포함됩니다. 질문 원문과 검색어
+본문은 저장하지 않습니다.
