@@ -13,8 +13,12 @@ from fastapi.staticfiles import StaticFiles
 from app.api.conversations import router as conversation_router
 from app.api.messages import router as message_router
 from app.api.sessions import router as session_router
+from app.api.tts import router as tts_router
+from app.api.voice import router as voice_router
 from app.core.preflight import HealthStatus
+from app.core.settings import load_voice_settings
 from app.services.errors import ServiceError, log_request_error
+from app.services.tts import SpeechWorker
 
 if TYPE_CHECKING:
     from app.core.runtime import Runtime
@@ -34,6 +38,7 @@ def create_app(runtime_factory: Callable[[], Runtime] | None = None) -> ChatbotA
     factory = _create_runtime if runtime_factory is None else runtime_factory
     holder: dict[str, Runtime] = {}
     lock = Lock()
+    speech_worker = SpeechWorker()
 
     def get_runtime() -> Runtime:
         with lock:
@@ -43,23 +48,31 @@ def create_app(runtime_factory: Callable[[], Runtime] | None = None) -> ChatbotA
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        if load_voice_settings().enable_tts_warmup and speech_worker.is_available():
+            await speech_worker.warmup()
         try:
             yield
         finally:
-            if 'runtime' in holder:
-                runtime = holder.pop('runtime')
-                try:
-                    if messages := getattr(runtime, 'messages', None):
-                        await messages.shutdown()
-                finally:
-                    runtime.close()
+            try:
+                if 'runtime' in holder:
+                    runtime = holder.pop('runtime')
+                    try:
+                        if messages := getattr(runtime, 'messages', None):
+                            await messages.shutdown()
+                    finally:
+                        runtime.close()
+            finally:
+                speech_worker.close()
 
     app = ChatbotApp(title='Chatbot', version='1.3', lifespan=lifespan)
     app.get_runtime = get_runtime
     app.state.get_runtime = get_runtime
+    app.state.speech_worker = speech_worker
     app.include_router(session_router)
     app.include_router(conversation_router)
     app.include_router(message_router)
+    app.include_router(tts_router)
+    app.include_router(voice_router)
 
     @app.exception_handler(ServiceError)
     async def known(request,exc):
