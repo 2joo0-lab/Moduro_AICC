@@ -985,6 +985,8 @@ def test_v23_langgraph_agents_and_json_policies() -> None:
         assert llm_ok.retry_calls == 1
         done_payload = [d for t, d in ev_ok if t == "done"][-1]
         assert done_payload["ack"] == "네, 바로 확인해 드릴게요."
+        assert done_payload["conversation_topic"]["title"] == "기초연금 지원 대상"
+        assert "기초연금" in done_payload["conversation_topic"]["summary"]
         assert "무조건 받으실 수 있습니다" not in done_payload["answer"]
         assert "129" in done_payload["answer"]
         assert cs_ok.last_assistant_reply == done_payload["answer"]
@@ -1002,7 +1004,9 @@ def test_v23_langgraph_agents_and_json_policies() -> None:
                 events = _parse_sse([event async for event in svc_ok.ask("기초연금 기준 알려줘")])
             lookup.assert_called_once()
             create.assert_not_called()
-            answer = next(data["answer"] for event, data in events if event == "done")
+            done = next(data for event, data in events if event == "done")
+            assert "conversation_topic" not in done
+            answer = done["answer"]
             assert "자료에서 확인하기 어렵습니다" in answer and "129" in answer
             assert [data["text"] for event, data in events if event == "delta"] == [answer]
 
