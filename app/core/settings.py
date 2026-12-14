@@ -85,6 +85,7 @@ class Settings:
     llm_timeout_seconds: float = 30
     db_timeout_ms: int = 10000
     voice: VoiceSettings = field(default_factory=VoiceSettings)
+    embedding_model: str = ''
 
     @property
     def llm_configured(self) -> bool:
@@ -127,6 +128,7 @@ def load_settings() -> Settings:
             llm_timeout_seconds=float(os.getenv('LLM_TIMEOUT_SECONDS', '30')),
             db_timeout_ms=int(os.getenv('DB_TIMEOUT_MS', '10000')),
             voice=load_voice_settings(),
+            embedding_model=os.getenv('EMBEDDING_MODEL', '').strip(),
         ).validate()
     except (ValueError, TypeError):
         raise ServiceError('CONFIG_INVALID') from None
