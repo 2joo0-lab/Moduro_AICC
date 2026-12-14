@@ -68,7 +68,7 @@ class CounselGraph:
         graph.add_edge("intent", "router")
         graph.add_conditional_edges("router", self._after_router, ["ack", "rag", "answer", END])
         graph.add_edge("ack", "rag")
-        graph.add_edge("rag", "answer")
+        graph.add_conditional_edges("rag", self._after_rag, ["answer", "output"])
         graph.add_conditional_edges("answer", self._after_answer, ["output", END])
         graph.add_edge("output", END)
         return graph
@@ -86,6 +86,10 @@ class CounselGraph:
                 return "ack"
             return "rag"
         return "answer"
+
+    @staticmethod
+    def _after_rag(state: CounselState) -> str:
+        return "output" if state.get("retrieval_failure") else "answer"
 
     @staticmethod
     def _after_answer(state: CounselState) -> str:
