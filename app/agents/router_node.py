@@ -12,11 +12,13 @@ from langgraph.config import get_stream_writer
 from langgraph.runtime import Runtime
 
 from app.agents.state import CounselState, TurnContext
+from app.agents.rag_node import NO_EVIDENCE_ANSWER
+from app.rag.debug import record, search_trace
 from app.services.intent_service import IntentService
 from app.services.pipeline_router import _commit_turn_state, decide_route
 
 
-def make_router_node(intent_service: IntentService):
+def make_router_node(intent_service: IntentService, *, debug: bool = False):
     async def router_node(state: CounselState, runtime: Runtime[TurnContext]) -> dict[str, Any]:
         ctx = runtime.context
         writer = get_stream_writer()
@@ -29,6 +31,33 @@ def make_router_node(intent_service: IntentService):
             policy=intent_service.policy,
             call_state=ctx.call_state,
         )
+        resolution = state.get("context_resolution")
+        if resolution in ("ambiguous", "unresolved") and decision.action.startswith("proceed_rag_"):
+            max_clarify = int(intent_service.policy.get("routing_policy", {}).get("max_clarify_turns", 2))
+            decision.should_call_agent = False
+            if ctx.call_state.clarify_count >= max_clarify or ctx.call_state.slot_states.get("service_name") == "unknown":
+                decision.action = "direct_reply"
+                decision.route = "unknown"
+                decision.exit_code = "E2"
+                decision.direct_response = NO_EVIDENCE_ANSWER
+            else:
+                question = "어떤 복지 제도를 말씀하시는지 제도 이름을 알려주시겠어요?"
+                decision.action = "ask_followup"
+                decision.route = "clarify"
+                decision.exit_code = None
+                decision.direct_response = question
+                analysis.needs_followup = True
+                analysis.missing_slots = ["service_name"]
+                analysis.followup_question = question
+            # A model guess is not an established topic when the reference is ambiguous.
+            analysis.slots = analysis.slots.model_copy(update={"service_name": None})
+            analysis.pair_id = analysis.intent
+            analysis.standalone_query = None
+            with search_trace(ctx.request_id, enabled=debug):
+                record("context_resolution", "completed", outcome=resolution, action=decision.action)
+                record("query_rewrite", "skipped", reason="unresolved_context")
+                record("query_expansion", "skipped", reason="unresolved_context")
+                record("retrieval", "skipped", reason="unresolved_context")
         _commit_turn_state(
             ctx.call_state,
             decision,
@@ -37,6 +66,10 @@ def make_router_node(intent_service: IntentService):
             pii_notice=state.get("pii_notice"),
             request_id=ctx.request_id,
         )
+        if resolution == "history" and analysis.slots.service_name:
+            ctx.call_state.slot_states["service_name"] = "inferred"
+            if decision.turn_trace is not None:
+                decision.turn_trace["slot_states"]["service_name"] = "inferred"
 
         if not decision.should_call_agent and decision.direct_response:
             reply = decision.direct_response
