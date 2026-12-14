@@ -107,6 +107,13 @@ def make_output_node(
 
         ack_text = state.get("ack_text")
         if decision.turn_trace is not None:
+            if allowed_source_ids is not None:
+                hits = state.get("db_hits", [])
+                decision.turn_trace["policy_ids"] = [hit["serv_id"] for hit in hits]
+                decision.turn_trace["policies"] = [
+                    {"serv_id": hit["serv_id"], "serv_nm": hit["serv_nm"], "url": hit.get("url")}
+                    for hit in hits
+                ]
             decision.turn_trace["output_warnings"] = output_warnings
             decision.turn_trace["ack_sent"] = bool(ack_text)
             decision.turn_trace["total_latency_ms"] = ctx.meter.summary()["latency_ms"]
