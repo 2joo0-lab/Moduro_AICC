@@ -15,6 +15,7 @@ import time
 from typing import TYPE_CHECKING, Optional, Protocol
 
 import httpx
+from app.rag.debug import record_payload
 
 from app.core.settings import (
     DEFAULT_LLM_MODEL,
@@ -25,6 +26,7 @@ from app.guardrails.output_guard import FORBIDDEN_SLOT_REQUEST
 from app.schemas.call_state import normalize_slot_key
 from app.schemas.intent import (
     INFO_INTENTS,
+    MEDICAL_SEARCH_TERMS,
     NON_SEARCH_INTENTS,
     POLICY,
     SUB_DISTRICTS,
@@ -38,6 +40,8 @@ from app.schemas.intent import (
     is_valid_sigungu,
     load_intent_policy,
     merge_slots,
+    search_topic_text,
+    starts_new_search_topic,
 )
 
 if TYPE_CHECKING:
@@ -73,7 +77,7 @@ INTENT_QUERY_SUFFIX = {
 
 # M1: 대명사·생략 발화를 누적 프로필과 현재 용건으로 합쳐 RAG 검색용 자립형 질의로 재작성
 def build_standalone_query(
-    cleaned_text: str, intent: str, slots: WelfareSlots
+    cleaned_text: str, intent: str, slots: WelfareSlots, *, purpose: str | None = None,
 ) -> Optional[str]:
     if intent not in INFO_INTENTS and intent != "ctrl.correct":
         return None
@@ -100,11 +104,22 @@ def build_standalone_query(
         parts.append(slots.service_name)
     if slots.utility_type:
         parts.append(f"{slots.utility_type} 요금감면")
-    elif slots.interest_theme and not slots.service_name:
-        parts.append(" ".join(slots.interest_theme))
-    if not parts:
+    elif not slots.service_name:
+        current_topic = search_topic_text(cleaned_text)
+        focus = "".join(current_topic.casefold().split())
+        explicit_terms = [
+            keyword for keyword in slots.query_keywords
+            if len(compact := "".join(keyword.casefold().split())) >= 2 and compact in focus
+        ]
+        if explicit_terms:
+            parts.extend(dict.fromkeys(explicit_terms))
+        elif slots.interest_theme:
+            parts.extend(slots.interest_theme)
+        elif purpose is None and cleaned_text:
+            parts.append(current_topic)
+    if not parts and purpose is None:
         return cleaned_text
-    suffix = INTENT_QUERY_SUFFIX.get(intent, "")
+    suffix = purpose or INTENT_QUERY_SUFFIX.get(intent, "")
     return " ".join(p for p in (*parts, suffix) if p).strip()
 
 
@@ -218,7 +233,9 @@ class IntentService:
         rule_slots: WelfareSlots,
         slot_states: Optional[dict[str, str]] = None,
     ) -> str:
-        known = merge_slots(prev_slots, rule_slots)
+        known = merge_slots(
+            prev_slots, rule_slots, topic_changed=starts_new_search_topic(cleaned_text, prev_slots, rule_slots),
+        )
         compact = {k: v for k, v in known.model_dump().items() if v not in (None, [])}
         unknown_keys = sorted(
             k for k, status in (slot_states or {}).items() if status == "unknown"
@@ -438,7 +455,20 @@ class IntentService:
         # 주제 전환 감지: 직전 service_name과 다른 새 복지 제도가 언급되면 용건 슬롯만 초기화(프로필 유지)
         new_service = rule_slots.service_name or parsed.slots.service_name
         prev_service = prev_slots.service_name if prev_slots is not None else None
-        topic_changed = bool(prev_service and new_service and new_service != prev_service)
+        topic_changed = starts_new_search_topic(cleaned_text, prev_slots, rule_slots)
+        if not topic_changed:
+            topic_changed = bool(prev_service and new_service and new_service != prev_service)
+        if "말고" in cleaned_text and rule_slots.query_keywords:
+            focus = "".join(cleaned_text.split("말고", 1)[1].split())
+            if not rule_slots.service_name and new_service and "".join(new_service.split()) not in focus:
+                parsed.slots.service_name = None
+        if not rule_slots.service_name and (
+            (topic_changed and parsed.slots.service_name == prev_service)
+            or set(MEDICAL_SEARCH_TERMS).intersection(rule_slots.query_keywords)
+        ):
+            parsed.slots.service_name = None
+        # Only retain benefit status from a confirmed slot or an explicit user expression.
+        parsed.slots.benefit_status = None
 
         if parsed.intent in NON_SEARCH_INTENTS:
             final_slots = WelfareSlots()
@@ -590,6 +620,7 @@ class IntentService:
         payload = self._build_user_payload(cleaned_text, prev_slots, rule_slots, slot_states)
         body = self._build_request_body(payload)
         async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
+            record_payload("intent_prompt", "sent", model=body["model"], messages=body["messages"])
             resp = await client.post(f"{self.base_url}/api/chat", json=body)
             resp.raise_for_status()
             raw = resp.json()["message"]["content"]

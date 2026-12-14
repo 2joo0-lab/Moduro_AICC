@@ -13,6 +13,7 @@ from langgraph.runtime import Runtime
 
 from app.agents.state import CounselState, TurnContext
 from app.guardrails import GuardrailError
+from app.rag.debug import record_payload
 from app.schemas.call_state import CallState
 from app.services.intent_service import IntentService
 from app.services.pipeline_router import UNKNOWN_REPLY_RE, _run_safety_gate
@@ -27,6 +28,7 @@ def make_guard_node(intent_service: IntentService):
         call_state = ctx.call_state
         call_state.next_turn()
         slots_before = call_state.compact_slots()
+        record_payload("raw_input", "received", text=ctx.question)
 
         try:
             cleaned_text, pii_masked, pii_notice, early = _run_safety_gate(
@@ -36,11 +38,16 @@ def make_guard_node(intent_service: IntentService):
                 ctx.request_id,
             )
         except GuardrailError as exc:
+            record_payload("input_guard", "blocked", error=type(exc).__name__)
             message = str(exc)
             writer({"type": "delta", "text": message})
             writer({"type": "final", "answer": message})
             return {"blocked": True, "final_answer": message}
 
+        record_payload(
+            "input_guard", "completed", cleaned_text=cleaned_text,
+            pii_masked=pii_masked, early_action=early.action if early else None,
+        )
         if early is not None:
             reply = early.direct_response or ""
             writer({"type": "delta", "text": reply})

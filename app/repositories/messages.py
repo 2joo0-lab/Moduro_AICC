@@ -3,12 +3,12 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 from uuid import UUID
 
-from sqlalchemy import Connection, func, insert, select, update
+from sqlalchemy import Connection, case, func, insert, select, update
 
 from app.models.conversation import Conversation
 from app.models.message import Message
 from app.models.session import ClientSession
-from app.schemas.conversations import ConversationStatus
+from app.schemas.conversations import ConversationStatus, ConversationTopic
 from app.schemas.messages import MessageResponse, MessageRole, MessageStatus
 from app.services.errors import ServiceError
 
@@ -124,10 +124,23 @@ class MessageRepository:
         return MessageResponse.model_validate(conn.execute(query).mappings().one())
 
     @staticmethod
-    def _touch_conversation(conn: Connection, conversation_id: UUID) -> None:
-        conn.execute(
-            update(Conversation).where(Conversation.id == conversation_id).values(updated_at=func.now())
-        )
+    def _touch_conversation(
+        conn: Connection, conversation_id: UUID, *, topic: ConversationTopic | None = None,
+    ) -> None:
+        query = update(Conversation).where(Conversation.id == conversation_id).values(updated_at=func.now())
+        if topic is not None:
+            legacy_auto_title = (
+                (Conversation.title == "복지제도 추천")
+                & Conversation.summary.startswith("복지제도 추천. 검색 근거:")
+            )
+            query = query.where(Conversation.deleted_at.is_(None)).values(
+                title=case(
+                    (func.nullif(func.btrim(Conversation.title), "").is_(None) | legacy_auto_title, topic.title),
+                    else_=Conversation.title,
+                ),
+                summary=topic.summary,
+            )
+        conn.execute(query)
 
     def history(self, conversation_id: UUID, before: int) -> list[tuple[str, str]]:
         assistant = Message.__table__.alias('assistant')
@@ -160,6 +173,7 @@ class MessageRepository:
 
     def transition(
         self, conversation_id: UUID, message_id: UUID, status: MessageStatus, content: str | None = None,
+        *, conversation_topic: ConversationTopic | None = None,
     ) -> MessageResponse | None:
         allowed = {
             MessageStatus.PROCESSING: (MessageStatus.PENDING,),
@@ -182,5 +196,5 @@ class MessageRepository:
             if row is None:
                 return None
             if status == MessageStatus.COMPLETED:
-                self._touch_conversation(conn, conversation_id)
+                self._touch_conversation(conn, conversation_id, topic=conversation_topic)
             return MessageResponse.model_validate(row)

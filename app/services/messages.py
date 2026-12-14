@@ -11,7 +11,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.schemas.agent import AskResponse
 from app.schemas.call_state import CallState
-from app.schemas.intent import extract_slots_rule, merge_slots
+from app.schemas.intent import extract_slots_rule, merge_slots, starts_new_search_topic
 from app.schemas.messages import MessageGenerationResponse, MessageResponse, MessageStatus
 from app.services.chat import sse_event
 from app.services.errors import ServiceError, llm_error, safe_diagnostic
@@ -48,7 +48,8 @@ class MessageService:
             seeded = None
             for role, text in history:
                 if role == 'user' and text:
-                    seeded = merge_slots(seeded, extract_slots_rule(text))
+                    current = extract_slots_rule(text)
+                    seeded = merge_slots(seeded, current, topic_changed=starts_new_search_topic(text, seeded, current))
             if seeded is not None:
                 state.sync_slot_states(seeded, source='inferred')
             self._call_states[conversation_id] = state
@@ -123,7 +124,9 @@ class MessageService:
         user, assistant = await run_in_threadpool(
             self.repo.start, conversation_id, _hash_token(token), content, regenerate_id,
         )
-        task = asyncio.create_task(self._generate(conversation_id, user, assistant, emit))
+        task = asyncio.create_task(self._generate(
+            conversation_id, user, assistant, emit, update_topic=regenerate_id is None,
+        ))
         self._tasks[assistant.id] = (conversation_id, task)
         task.add_done_callback(lambda finished: self._forget(assistant.id, finished))
         return user, assistant, task
@@ -154,6 +157,7 @@ class MessageService:
     async def _generate(
         self, conversation_id: UUID, user: MessageResponse, assistant: MessageResponse,
         emit: Callable[[str], None] | None,
+        *, update_topic: bool = True,
     ) -> MessageResponse:
         started = await run_in_threadpool(
             self.repo.transition, conversation_id, assistant.id, MessageStatus.PROCESSING,
@@ -164,7 +168,7 @@ class MessageService:
         try:
             history = await run_in_threadpool(self.repo.history, conversation_id, user.sequence_no)
             call_state = self._get_or_init_call_state(conversation_id, history)
-            answer = await self._answer(user, assistant, history, call_state, emit)
+            response = await self._answer(user, assistant, history, call_state, emit)
         except Exception as exc:
             failed = await run_in_threadpool(
                 self.repo.transition, conversation_id, assistant.id, MessageStatus.FAILED,
@@ -173,14 +177,15 @@ class MessageService:
                 return await self._get_required(conversation_id, assistant.id)
             raise llm_error(exc) from exc
         completed = await run_in_threadpool(
-            self.repo.transition, conversation_id, assistant.id, MessageStatus.COMPLETED, answer,
+            self.repo.transition, conversation_id, assistant.id, MessageStatus.COMPLETED, response.answer,
+            conversation_topic=response.conversation_topic if update_topic else None,
         )
         return completed or await self._get_required(conversation_id, assistant.id)
 
     async def _answer(
         self, user: MessageResponse, assistant: MessageResponse, history: list[tuple[str, str]],
         call_state: CallState, emit: Callable[[str], None] | None,
-    ) -> str:
+    ) -> AskResponse:
         async with aclosing(self.agent.ask(
             user.content or '', request_id=str(assistant.id), history=history, call_state=call_state,
         )) as events:
@@ -191,7 +196,7 @@ class MessageService:
                 if name == 'event: done':
                     response = AskResponse.model_validate_json(payload)
                     if response.status == 'completed':
-                        return response.answer
+                        return response
                     break
                 if name == 'event: error':
                     break

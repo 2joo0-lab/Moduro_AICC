@@ -8,15 +8,17 @@ from __future__ import annotations
 
 import logging
 from collections.abc import AsyncGenerator, Callable, Sequence
-from contextlib import aclosing
+from contextlib import aclosing, nullcontext
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from app.agents import CounselGraph, TurnContext, initial_state
 from app.core.models import make_model
 from app.guardrails import GuardrailError
+from app.rag.debug import SearchTrace
 from app.schemas.agent import AskResponse, Validation
 from app.schemas.call_state import CallState
+from app.schemas.conversations import ConversationTopic
 from app.schemas.intent import WelfareSlots
 from app.services.ack_agent import AckAgent
 from app.services.chat import sse_event
@@ -59,7 +61,10 @@ class AgentService:
         self._compiled_graph = self.counsel_graph.compile()
 
     # 최종 응답을 AskResponse 계약에 맞춰 SSE done 이벤트로 직렬화
-    def _done_event(self, request_id: str, answer: str, meter: Meter, ack: str | None = None) -> str:
+    def _done_event(
+        self, request_id: str, answer: str, meter: Meter, ack: str | None = None,
+        conversation_topic: ConversationTopic | None = None,
+    ) -> str:
         response = AskResponse(
             request_id=request_id,
             status="completed" if answer.strip() else "incomplete",
@@ -67,8 +72,11 @@ class AgentService:
             validation=Validation(citations_match_context=True, required_tools_observed=True),
             latency_ms=meter.summary()["latency_ms"],
             ack=ack,
+            conversation_topic=conversation_topic,
         )
-        return sse_event("done", response.model_dump(mode="json"))
+        return sse_event(
+            "done", response.model_dump(mode="json", exclude={"conversation_topic"} if conversation_topic is None else None),
+        )
 
     # LangGraph 멀티 노드 실행 결과를 SSE 이벤트(delta / done / error)로 스트리밍 반환
     async def ask(
@@ -94,6 +102,11 @@ class AgentService:
 
         final_event: dict[str, Any] | None = None
         ack_text: str | None = None
+        trace = (
+            SearchTrace(request_id, include_payloads=True)
+            if self.settings.rag_search_debug and self.settings.rag_search_debug_payloads
+            else None
+        )
         try:
             stream = self._compiled_graph.astream(
                 initial_state(),
@@ -101,7 +114,11 @@ class AgentService:
                 stream_mode="custom",
             )
             async with aclosing(stream) as events:
-                async for event in events:
+                while True:
+                    with trace.capture() if trace else nullcontext():
+                        event = await anext(events, None)
+                    if event is None:
+                        break
                     if event["type"] == "ack":
                         ack_text = event["text"]
                         yield sse_event("ack", {"text": event["text"], "kind": event["kind"]})
@@ -119,6 +136,9 @@ class AgentService:
             logger.warning("채팅 스트림 오류 diagnostic=%s", safe_diagnostic(error))
             yield sse_event("error", error.envelope())
             return
+        finally:
+            if trace:
+                trace.finish()
 
         if final_event is None:
             yield sse_event("error", ServiceError("INTERNAL_ERROR", "internal_error").envelope())
@@ -129,4 +149,5 @@ class AgentService:
             final_event.get("answer", ""),
             meter,
             final_event.get("ack", ack_text),
+            final_event.get("conversation_topic"),
         )

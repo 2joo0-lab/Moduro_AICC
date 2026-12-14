@@ -27,6 +27,7 @@ class CounselState(TypedDict, total=False):
     # P4 발화 분석 · P5 라우팅 결과
     analysis: IntentAnalysisResult | None
     decision: RouteDecision | None
+    context_resolution: str
 
     # P6 선응답 · P7 RAG 근거 검색 결과
     ack_text: str | None

@@ -332,7 +332,7 @@ _NATIVE_ONES_PAT = "|".join(re.escape(k) for k in sorted(NATIVE_ONES, key=len, r
 _SINO_TENS_PAT = "|".join(re.escape(k) for k in sorted(SINO_TENS, key=len, reverse=True))
 _SINO_ONES_PAT = "|".join(re.escape(k) for k in sorted(set(NATIVE_ONES) | set(SINO_ONES), key=len, reverse=True))
 NATIVE_AGE_RE = re.compile(
-    rf"({_NATIVE_TENS_PAT})({_NATIVE_ONES_PAT})?"
+    rf"({_NATIVE_TENS_PAT})(?:\s*({_NATIVE_ONES_PAT})|(?!\s*(?:{_NATIVE_ONES_PAT})))"
     r"(?!\s*(?:만\s*원|억|원|%|퍼센트|개|명|번|회|년|개월|시간|분))"
     r"(?=\s|$|[.,!?]|살|세|이|야|인데|넘)"
 )
@@ -343,6 +343,9 @@ KNOWN_SERVICES: list[str] = list(SLOT_LEXICON["known_services"])
 LIFE_CYCLE_KEYWORDS: tuple[tuple[str, str], ...] = tuple(tuple(p) for p in SLOT_LEXICON["life_cycle_keywords"])
 HOUSEHOLD_KEYWORDS: tuple[tuple[str, str], ...] = tuple(tuple(p) for p in SLOT_LEXICON["household_keywords"])
 BENEFIT_KEYWORDS: tuple[tuple[str, str], ...] = tuple(tuple(p) for p in SLOT_LEXICON["benefit_keywords"])
+UNCONFIRMED_BENEFIT_RE = re.compile(
+    r"^(?:이면|라면|이라면|인가[요?]|인지|일까요|될까요|이?아니|이?아닌|이?아닙)"
+)
 HOUSING_KEYWORDS: tuple[tuple[str, str], ...] = tuple(tuple(p) for p in SLOT_LEXICON["housing_keywords"])
 UTILITY_KEYWORDS: tuple[tuple[str, str], ...] = tuple(tuple(p) for p in SLOT_LEXICON["utility_keywords"])
 CALLER_ROLE_KEYWORDS: dict[str, tuple[str, ...]] = {
@@ -384,7 +387,7 @@ def _fuzzy_match_service_token(token: str, *, threshold: float = 0.85) -> Option
 
 # 한 발화에 언급된 복지제도들을 등장 순서대로 모두 추출 (M5 다중 용건 대기열용)
 def extract_all_services_rule(text: str) -> list[str]:
-    service_focus = text.split("말고", 1)[1].strip() if "말고" in text else text
+    service_focus = search_topic_text(text)
     compact = service_focus.replace(" ", "")
     candidates: list[tuple[int, int, str]] = []
     for alias, std_name in PROGRAM_ALIASES.items():
@@ -746,7 +749,38 @@ def _normalize_utility_type(raw: str) -> Optional[str]:
     return None
 
 
-# 정규식·사전으로 정형·구어체 슬롯을 선추출 (정정 표현 '말고'가 있으면 새 대상 우선)
+TOPIC_SWITCH_RE = re.compile(r"다른\s*(?:얘기|이야기|질문|주제)|별개로|그건\s*됐고")
+MEDICAL_SEARCH_TERMS = ("수술", "의료비")
+
+
+def search_topic_text(text: str) -> str:
+    corrected = text.split("말고", 1)[-1]
+    return TOPIC_SWITCH_RE.split(corrected)[-1].strip()
+
+
+def extract_search_topic_keywords(text: str) -> list[str]:
+    focus = "".join(search_topic_text(text).split())
+    return [
+        term for term in ("연금", "월세", "주거급여", "전기요금", "난방비", "장기요양", "수술", "의료비")
+        if term in focus
+    ]
+
+
+def starts_new_search_topic(text: str, previous: WelfareSlots | None, current: WelfareSlots) -> bool:
+    if previous is None:
+        return False
+    if TOPIC_SWITCH_RE.search(text) or ("말고" in text and current.query_keywords):
+        return True
+    if current.service_name and previous.service_name and current.service_name != previous.service_name:
+        return True
+    if not set(MEDICAL_SEARCH_TERMS).intersection(current.query_keywords):
+        return False
+    if previous.service_name or previous.query_keywords or previous.interest_theme:
+        former_topic = " ".join([previous.service_name or "", *previous.query_keywords, *previous.interest_theme])
+        return not any(term in former_topic for term in (*MEDICAL_SEARCH_TERMS, "신체건강", "의료급여"))
+    return False
+
+
 def extract_slots_rule(text: str) -> WelfareSlots:
     data: dict = {
         "region_sido": None,
@@ -763,12 +797,12 @@ def extract_slots_rule(text: str) -> WelfareSlots:
         "service_name": None,
         "interest_theme": [],
         "utility_type": None,
-        "query_keywords": [],
+        "query_keywords": extract_search_topic_keywords(text),
     }
 
     # 프로필 슬롯(지역·나이·가구 등)은 전체 문장에서 추출하고, 제도명만 'A 말고 B' 정정 시 B를 우선
     focus_text = text
-    service_focus = text.split("말고", 1)[1].strip() if "말고" in text else text
+    service_focus = search_topic_text(text)
 
     for alias, (sido, sgg) in REGION_ALIASES.items():
         if alias in focus_text:
@@ -833,7 +867,8 @@ def extract_slots_rule(text: str) -> WelfareSlots:
     # 현재 수급 자격 (@BENEFIT)
     compact_focus = focus_text.replace(" ", "")
     for kw, val in BENEFIT_KEYWORDS:
-        if kw in compact_focus:
+        _, match, tail = compact_focus.partition(kw)
+        if match and not UNCONFIRMED_BENEFIT_RE.match(tail):
             data["benefit_status"] = val
             break
 

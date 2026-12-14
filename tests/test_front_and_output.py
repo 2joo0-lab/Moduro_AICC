@@ -567,6 +567,43 @@ def test_pair_table_forbidden_slots_and_multiturn() -> None:
         WelfareSlots(region_sido="경기도", region_sigungu="성남시", age=72, household_type=["부부가구"], service_name="기초연금"),
     )
     assert sq and "성남시" in sq and "72세" in sq and "기초연금" in sq and "신청" in sq
+    correction = "기초연금 말고 월세 지원을 알려줘"
+    corrected = svc._finalize_result(
+        correction,
+        json.dumps({
+            "intent": "ctrl.correct", "sentiment": "neutral", "needs_followup": False,
+            "slots": {"service_name": "기초연금"},
+        }),
+        WelfareSlots(service_name="기초연금", age=60, query_keywords=["연금"]),
+        extract_slots_rule(correction),
+        0.0,
+    )
+    assert corrected.topic_changed and corrected.slots.age == 60
+    assert corrected.slots.service_name is None
+    assert corrected.standalone_query and "월세" in corrected.standalone_query and "기초연금" not in corrected.standalone_query
+    starting_slots = extract_slots_rule("내가 예순 다섯 되는디 나라에서 주는 돈이 있나요?")
+    assert starting_slots.age == 65 and starting_slots.life_cycle == "노년"
+    assert extract_slots_rule("예순 다섯만 원을 냈어요").age is None
+    assert extract_slots_rule("의료급여 1종이면 받을 수 있나요?").benefit_status is None
+    starting_slots.query_keywords = ["나라에서 주는 돈"]
+    surgery_turns = (
+        "이번에 내가 수술했는데 돈탈수있어?",
+        "아까 돈 주는거랑 다른 얘기이긴 한데 내가 수술을 했으야. 지원 정책이 있는감?",
+    )
+    for utterance in surgery_turns:
+        surgery = svc._finalize_result(
+            utterance,
+            json.dumps({
+                "intent": "ask.eligibility", "sentiment": "neutral", "needs_followup": False,
+                "slots": {"service_name": "의료급여", "benefit_status": "의료 1종", "query_keywords": ["수술비 지원"]},
+            }),
+            starting_slots, extract_slots_rule(utterance), 0.0,
+        )
+        assert surgery.topic_changed and surgery.slots.age == 65
+        assert surgery.slots.benefit_status is None and surgery.slots.service_name is None
+        assert surgery.standalone_query and "수술" in surgery.standalone_query and "의료 1종" not in surgery.standalone_query
+        assert "나라에서 주는 돈" not in surgery.slots.query_keywords
+        starting_slots = surgery.slots
 
     # 5) M5 다중 용건 대기열 적재 + ctrl.end 누락 방지 + ctrl.resume 이전 용건 복귀
     svcs = extract_all_services_rule("기초연금이랑 에너지바우처 둘 다 알려줘")
@@ -821,9 +858,11 @@ def test_v23_langgraph_agents_and_json_policies() -> None:
     class _FakeRag:
         def __init__(self) -> None:
             self.calls = 0
+            self.query = ""
 
         def search_welfare(self, slots, *, query: str, limit: int = 3):
             self.calls += 1
+            self.query = query
             return [{
                 "serv_id": "WLF00001164", "serv_nm": "기초연금",
                 "summary": "만 65세 이상 소득인정액 기준 지원", "retrieval": "hybrid",
@@ -946,6 +985,13 @@ def test_v23_langgraph_agents_and_json_policies() -> None:
         assert llm_ok.retry_calls == 1
         done_payload = [d for t, d in ev_ok if t == "done"][-1]
         assert done_payload["ack"] == "네, 바로 확인해 드릴게요."
+        assert done_payload["conversation_topic"]["title"] == "기초연금 지원 대상"
+        assert "기초연금" in done_payload["conversation_topic"]["summary"]
+        from app.agents.output_node import _conversation_topic
+        explore = IntentAnalysisResult(cleaned_text="받을 수 있는 복지를 알려줘", intent="ask.explore", sentiment="neutral")
+        hits = [{"serv_nm": name} for name in ("노인맞춤돌봄서비스", "기초연금", "노인일자리")]
+        topic = _conversation_topic(explore, hits, "기초연금과 노인일자리를 확인할 수 있습니다.")
+        assert topic is not None and topic.title == "기초연금·노인일자리 추천"
         assert "무조건 받으실 수 있습니다" not in done_payload["answer"]
         assert "129" in done_payload["answer"]
         assert cs_ok.last_assistant_reply == done_payload["answer"]
@@ -963,9 +1009,42 @@ def test_v23_langgraph_agents_and_json_policies() -> None:
                 events = _parse_sse([event async for event in svc_ok.ask("기초연금 기준 알려줘")])
             lookup.assert_called_once()
             create.assert_not_called()
-            answer = next(data["answer"] for event, data in events if event == "done")
+            done = next(data for event, data in events if event == "done")
+            assert "conversation_topic" not in done
+            answer = done["answer"]
             assert "자료에서 확인하기 어렵습니다" in answer and "129" in answer
             assert [data["text"] for event, data in events if event == "delta"] == [answer]
+
+        from app.rag.queries import expand, rewrite
+        vague = IntentAnalysisResult(
+            cleaned_text="달마다 나라에서 받을 수 있는 돈이 있나요?",
+            intent="ask.explore", sentiment="neutral", slots=WelfareSlots(age=60),
+        )
+        canonical = rewrite(vague)
+        assert "매월 지급되는 현금성 복지 급여" in canonical and "60세" in canonical
+        assert len(set(expand(vague, canonical))) == 2
+
+        rag_followup = _FakeRag()
+        followup_service = AgentService(
+            settings, repo=None, rag_service=rag_followup,
+            model_factory=lambda: llm_ok,  # type: ignore[arg-type]
+            intent_service=_AsyncStubIntent(
+                lambda text, *_: IntentAnalysisResult(cleaned_text=text, intent="ask.apply", sentiment="neutral")
+            ),
+        )
+        with patch("app.agents.answer_node.create_agent", side_effect=_fake_create_agent):
+            _ = [event async for event in followup_service.ask(
+                "그거 신청은 어디서 해요?", history=[("user", "기초연금 알려줘")],
+            )]
+        assert rag_followup.calls == 1 and "기초연금 신청처" in rag_followup.query
+
+        with patch("app.agents.answer_node.create_agent") as create:
+            events = _parse_sse([event async for event in followup_service.ask(
+                "그거 신청은 어디서 해요?", history=[("user", "기초연금과 에너지바우처 알려줘")],
+            )])
+        create.assert_not_called()
+        assert rag_followup.calls == 1
+        assert "어떤 복지 제도" in next(data["answer"] for event, data in events if event == "done")
 
         # (d) 음성·TTS 라우터 및 설정 모듈 로드 스모크 확인
         from app.api.tts import router as tts_router

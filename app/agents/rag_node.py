@@ -9,7 +9,9 @@ from langgraph.runtime import Runtime
 from starlette.concurrency import run_in_threadpool
 
 from app.agents.state import CounselState, TurnContext
-from app.rag.debug import record, search_stage, search_trace
+from app.rag.debug import record, record_payload, search_stage, search_trace
+from app.rag.queries import expand, rewrite
+from app.services.welfares import WelfareService
 
 logger = logging.getLogger("uvicorn.error")
 NO_EVIDENCE_ANSWER = "자료에서 확인하기 어렵습니다. 보건복지상담센터 129에 문의해 주세요."
@@ -35,12 +37,36 @@ def make_rag_node(rag_service: Any, *, debug: bool = False):
             failure = "no_evidence"
             if rag_service is not None and hasattr(rag_service, "search_welfare"):
                 try:
+                    record("context_resolution", "completed", outcome=state.get("context_resolution"))
+                    query = analysis.standalone_query or analysis.cleaned_text
+                    expansions: tuple[str, ...] = ()
+                    try:
+                        with search_stage("query_rewrite") as result:
+                            query = rewrite(analysis)
+                            result["changed"] = query != analysis.cleaned_text
+                    except (TypeError, ValueError):
+                        record("query_rewrite_fallback", "completed", source="standalone_query" if analysis.standalone_query else "cleaned_text")
+                    try:
+                        with search_stage("query_expansion") as result:
+                            expansions = expand(analysis, query)
+                            result["count"] = len(expansions)
+                    except (TypeError, ValueError):
+                        record("query_expansion_fallback", "completed", count=0)
+                    record_payload(
+                        "retrieval_input", "prepared", canonical_query=query, expanded_queries=expansions,
+                        slots=analysis.slots.model_dump(mode="json", exclude_none=True),
+                    )
+                    analysis.standalone_query = query
+                    if decision.turn_trace is not None:
+                        decision.turn_trace["query_expansion_count"] = len(expansions)
                     with search_stage("retrieval", route=decision.action, limit=3) as result:
+                        options = {"expansions": expansions} if isinstance(rag_service, WelfareService) else {}
                         hits = await run_in_threadpool(
                             rag_service.search_welfare,
                             analysis.slots,
-                            query=analysis.standalone_query or analysis.cleaned_text,
+                            query=query,
                             limit=3,
+                            **options,
                         )
                         result["hit_count"] = len(hits)
                         result["methods"] = sorted({hit.get("retrieval", "ilike") for hit in hits})
@@ -48,7 +74,7 @@ def make_rag_node(rag_service: Any, *, debug: bool = False):
                     failure = "retrieval_failed"
                     hits = []
                     logger.warning(
-                        "복지 근거 조회 실패 request_id=%s error=%s",
+                        "[RAG][retrieval][failed] 복지 근거 조회 실패 request_id=%s error=%s",
                         ctx.request_id, type(exc).__name__,
                     )
             else:

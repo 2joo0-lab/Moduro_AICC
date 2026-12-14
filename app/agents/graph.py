@@ -57,7 +57,7 @@ class CounselGraph:
         graph = StateGraph(CounselState, context_schema=TurnContext)
         graph.add_node("guard", make_guard_node(self.intent_service))
         graph.add_node("intent", make_intent_node(self.intent_service))
-        graph.add_node("router", make_router_node(self.intent_service))
+        graph.add_node("router", make_router_node(self.intent_service, debug=self.settings.rag_search_debug))
         graph.add_node("ack", make_ack_node(self.ack_agent))
         graph.add_node("rag", make_rag_node(self.rag_service, debug=self.settings.rag_search_debug))
         graph.add_node("answer", make_answer_node(self.settings, self.model_factory, self.rag_service))
