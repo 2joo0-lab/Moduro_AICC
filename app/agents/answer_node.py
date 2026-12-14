@@ -21,6 +21,7 @@ from app.agents.state import CounselState, TurnContext
 from app.guardrails import GuardrailError, check_stream_chunk, make_default_middlewares
 from app.policies.prompts import WELFARE_SYSTEM_PROMPT
 from app.rag.debug import record_payload
+from app.schemas.intent import BIRTH_YEAR_RE, birth_year_age
 
 if TYPE_CHECKING:
     from langchain_ollama import ChatOllama
@@ -70,6 +71,12 @@ def build_system_prompt(
         context_sections.append(f"[상담 맥락 기준 질의: {decision.analysis.standalone_query}]")
     if decision.empathy_opening_hint:
         context_sections.append(f"[응대 톤 지시]\n{decision.empathy_opening_hint}")
+    if age := birth_year_age(decision.analysis.cleaned_text):
+        context_sections.append(
+            f"[서버에서 계산한 만 나이]\n{age.explanation}\n"
+            "생일 정보가 없으므로 고객의 만 나이를 하나로 단정하거나 다시 계산하지 마세요. "
+            "고객의 나이를 설명할 때는 위 문장을 그대로 사용하고, 제도 기준 나이와 구분하세요."
+        )
 
     if not context_sections:
         return WELFARE_SYSTEM_PROMPT
@@ -102,8 +109,15 @@ def make_answer_node(
                 middleware=middleware,
             )
             recent_history = list(ctx.history[-HISTORY_MESSAGES:])
+            question = decision.analysis.cleaned_text
+            if age := birth_year_age(question):
+                age_summary = (
+                    f"만 {age.before_birthday}세 또는 {age.after_birthday}세"
+                    if age.before_birthday != age.after_birthday else "만 0세"
+                )
+                question = BIRTH_YEAR_RE.sub(f"{age_summary}(서버 계산 기준 {age.reference_year}년)", question)
             stream = agent.astream(
-                {"messages": [*recent_history, ("user", decision.analysis.cleaned_text)]},
+                {"messages": [*recent_history, ("user", question)]},
                 stream_mode="messages",
                 version="v2",
             )
