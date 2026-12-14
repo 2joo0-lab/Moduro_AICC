@@ -23,6 +23,12 @@ def _load_model(model_id: str):
     return processor, model
 
 
+def warm_transcription() -> None:
+    model_id = load_voice_settings().stt_model
+    with _inference_lock:
+        _load_model(model_id)
+
+
 def transcribe(samples: "np.ndarray") -> str:
     import torch
 
