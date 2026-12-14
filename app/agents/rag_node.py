@@ -13,6 +13,10 @@ from app.rag.debug import record, search_stage, search_trace
 
 logger = logging.getLogger("uvicorn.error")
 NO_EVIDENCE_ANSWER = "자료에서 확인하기 어렵습니다. 보건복지상담센터 129에 문의해 주세요."
+POLICY_FIELDS = (
+    "serv_id", "serv_nm", "url", "source", "region", "org", "summary", "target_detail",
+    "criteria", "benefit", "apply_guide", "contact", "reference_year", "retrieval", "score",
+)
 
 
 def make_rag_node(rag_service: Any, *, debug: bool = False):
@@ -59,6 +63,10 @@ def make_rag_node(rag_service: Any, *, debug: bool = False):
                 ][:3]
                 result["candidate_count"] = len(hits)
                 result["source_ids"] = [hit["serv_id"] for hit in selected]
+                result["policies"] = [
+                    {field: hit[field] for field in POLICY_FIELDS if field in hit}
+                    for hit in selected
+                ]
 
             if selected:
                 return {
