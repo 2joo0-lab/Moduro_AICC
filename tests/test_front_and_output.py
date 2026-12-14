@@ -428,6 +428,22 @@ def test_escalation_ten_rules() -> None:
 
 # 2층 인텐트(정보5+제어5), 구어체·한글나이 정규화, 프로필 유지/용건 초기화 분리 검증
 def test_v2_intents_and_colloquial_slots() -> None:
+    from app.schemas.intent import birth_year_age
+
+    age = birth_year_age("1950년생", current_year=2026)
+    assert age is not None and (age.before_birthday, age.after_birthday) == (75, 76)
+    assert birth_year_age("1950년생과 1960년생", current_year=2026) is None
+    assert birth_year_age("2030년생", current_year=2026) is None
+    age_slots = extract_slots_rule("2026년 기준 1961년생인데 기초연금 알려줘")
+    assert (age_slots.age, age_slots.age_band, age_slots.life_cycle) == (None, None, None)
+    incorrect_model_age = json.dumps({
+        "intent": "ask.eligibility", "sentiment": "neutral", "slots": {"age": 74, "service_name": "기초연금"},
+        "needs_followup": False,
+    })
+    question = "2026년 기준 1950년생인데 기초연금 받을 수 있나요?"
+    analysis = IntentService()._finalize_result(question, incorrect_model_age, None, extract_slots_rule(question), 0.0)
+    assert (analysis.slots.age, analysis.slots.age_band, analysis.slots.life_cycle) == (None, "70+", "노년")
+
     # 1) 구어체 제도 별칭 + 한글 수사 나이(전 연령) + 지역 별칭·수급·주거·요금·역할 추출
     s_senior = extract_slots_rule("분당 사는 일흔둘 혼자 노인인데 노령연금 말고 실버론이랑 전기세 감면 알려줘")
     assert s_senior.region_sido == "경기도" and s_senior.region_sigungu == "성남시"
@@ -913,6 +929,10 @@ def test_v23_langgraph_agents_and_json_policies() -> None:
         ev_crisis = _parse_sse([ev async for ev in svc_crisis.ask("짐 다 정리하고 편히 가려는데 기초연금 해지하면?", call_state=cs_crisis)])
         assert rag_crisis.calls == 0 and cs_crisis.tier1_locked is True
         assert "109" in [d for t, d in ev_crisis if t == "done"][-1]["answer"]
+        ev_age = _parse_sse([ev async for ev in svc_crisis.ask("2026년 기준 1950년생은 몇 살인가요?")])
+        age_answer = [d for t, d in ev_age if t == "done"][-1]["answer"]
+        assert "만 75세" in age_answer and "만 76세" in age_answer and "74" not in age_answer
+        assert rag_crisis.calls == 0
 
         # (b) 되묻기(P5 clarify): rag/answer 미호출, 즉시 되묻기 반환
         rag_clarify = _FakeRag()
