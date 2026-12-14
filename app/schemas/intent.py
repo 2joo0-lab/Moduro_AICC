@@ -11,6 +11,8 @@ from __future__ import annotations
 import difflib
 import json
 import re
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -321,6 +323,15 @@ SIGUNGU_RE = re.compile(
 )
 INVALID_REGION_TOKEN_RE = re.compile(r"(?<![가-힣])([가-힣]{2,4}(?:구|군|시))(?![가-힣])")
 AGE_RE = re.compile(r"(?:만\s*)?(\d{1,3})\s*(?:세|살)")
+BIRTH_YEAR_RE = re.compile(r"(?<!\d)(\d{4})\s*년\s*(?:생|출생)")
+AGE_REFERENCE_YEAR_RE = re.compile(r"(?<!\d)(\d{4})\s*년\s*(?:도\s*)?기준(?:으로)?")
+AGE_ONLY_QUESTION_RE = re.compile(
+    r"[\s,]*(?:인데|이면|이라면|의)?\s*(?:는|은)?\s*(?:올해\s*)?(?:만\s*)?"
+    r"(?:몇\s*(?:세|살)|나이(?:가|는)?\s*어떻게)"
+    r"(?:\s*(?:이야|인가요|이에요|이죠|이세요|이니|이냐|이지|인가|이신가요|"
+    r"입니까|되나요|돼요|돼|인지\s*알려\s*(?:줘|주세요)))?"
+    r"[?!.\s]*"
+)
 
 _KO_NUMS = SLOT_LEXICON["korean_numbers"]
 NATIVE_TENS: dict[str, int] = dict(_KO_NUMS["native_tens"])
@@ -596,6 +607,48 @@ def parse_korean_age(text: str) -> Optional[int]:
     return None
 
 
+@dataclass(frozen=True)
+class BirthYearAge:
+    birth_year: int
+    reference_year: int
+    before_birthday: int
+    after_birthday: int
+
+    @property
+    def explanation(self) -> str:
+        if self.before_birthday == self.after_birthday:
+            return f"{self.reference_year}년에 태어난 분은 그해 만 0세입니다."
+        return (
+            f"{self.birth_year}년생은 {self.reference_year}년 기준 "
+            f"생일이 지나기 전에는 만 {self.before_birthday}세, "
+            f"생일 당일부터는 만 {self.after_birthday}세입니다."
+        )
+
+
+def birth_year_age(text: str, *, current_year: int | None = None) -> BirthYearAge | None:
+    birth_years = {int(match) for match in BIRTH_YEAR_RE.findall(text)}
+    reference_years = {int(match) for match in AGE_REFERENCE_YEAR_RE.findall(text)}
+    if len(birth_years) != 1 or len(reference_years) > 1:
+        return None
+    birth_year = birth_years.pop()
+    reference_year = (
+        reference_years.pop() if reference_years
+        else current_year if current_year is not None
+        else datetime.now(timezone(timedelta(hours=9))).year
+    )
+    age = reference_year - birth_year
+    if not 0 <= age <= 120:
+        return None
+    return BirthYearAge(birth_year, reference_year, max(0, age - 1), age)
+
+
+def birth_year_age_question(text: str) -> BirthYearAge | None:
+    question = AGE_REFERENCE_YEAR_RE.sub("", BIRTH_YEAR_RE.sub("", text)).strip()
+    if AGE_ONLY_QUESTION_RE.fullmatch(question):
+        return birth_year_age(text)
+    return None
+
+
 # 정수 나이를 복지로 생애주기 6단계로 매핑
 def age_to_life_cycle(age: int) -> str:
     if age <= 5:
@@ -844,8 +897,13 @@ def extract_slots_rule(text: str) -> WelfareSlots:
                 data["region_sigungu"] = cand
                 break
 
-    age_val = parse_korean_age(focus_text)
-    if age_val is not None:
+    if age_range := birth_year_age(focus_text):
+        lower, upper = age_range.before_birthday, age_range.after_birthday
+        if age_to_age_band(lower) == age_to_age_band(upper):
+            data["age_band"] = age_to_age_band(upper)
+        if age_to_life_cycle(lower) == age_to_life_cycle(upper):
+            data["life_cycle"] = age_to_life_cycle(upper)
+    elif (age_val := parse_korean_age(focus_text)) is not None:
         data["age"] = age_val
         data["age_band"] = age_to_age_band(age_val)
         data["life_cycle"] = age_to_life_cycle(age_val)
