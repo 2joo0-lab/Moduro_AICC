@@ -265,6 +265,10 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+rag = [
+    { name = "torch" },
+    { name = "transformers" },
+]
 voice = [
     { name = "numpy" },
     { name = "silero-vad" },
@@ -282,11 +286,13 @@ requires-dist = [
     { name = "python-dotenv", specifier = ">=1.2.4" },
     { name = "silero-vad", marker = "extra == 'voice'", specifier = ">=6.3" },
     { name = "sqlalchemy", specifier = ">=2.1.10" },
+    { name = "torch", marker = "extra == 'rag'" },
+    { name = "transformers", marker = "extra == 'rag'" },
     { name = "transformers", extras = ["audio", "torch"], marker = "extra == 'voice'" },
     { name = "uvicorn" },
     { name = "websockets" },
 ]
-provides-extras = ["voice"]
+provides-extras = ["rag", "voice"]
 
 [[package]]
 name = "click"
