@@ -1,24 +1,29 @@
 """python -m app.main 또는 uvicorn app.main:app."""
 from __future__ import annotations
 
+import asyncio
+import logging
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError, ResponseValidationError
 from fastapi.responses import JSONResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
 from app.api.conversations import router as conversation_router
 from app.api.messages import router as message_router
 from app.api.sessions import router as session_router
+from app.api.static_chat import router as static_chat_router
 from app.api.tts import router as tts_router
-from app.api.voice import router as voice_router
+from app.api.voice import SAMPLE_RATE, SPEECH_SECONDS, router as voice_router
 from app.core.preflight import HealthStatus
 from app.core.settings import load_voice_settings
 from app.services.errors import ServiceError, log_request_error
-from app.services.tts import SpeechWorker
+from app.services.transcription import warm_transcription
+from app.services.tts import GREETING_TEXT, SpeechWorker, prepare_greeting_audio
 
 if TYPE_CHECKING:
     from app.core.runtime import Runtime
@@ -34,11 +39,28 @@ def _create_runtime() -> Runtime:
     return Runtime()
 
 
-def create_app(runtime_factory: Callable[[], Runtime] | None = None) -> ChatbotApp:
+def create_app(runtime_factory: Callable[[], Runtime] | None = None, *, serve_static: bool = True) -> ChatbotApp:
     factory = _create_runtime if runtime_factory is None else runtime_factory
     holder: dict[str, Runtime] = {}
     lock = Lock()
     speech_worker = SpeechWorker()
+    directory = Path(__file__).resolve().parent
+    static_dir = directory / 'static'
+    greeting_dir = static_dir / 'audio'
+    greeting_audio = None
+
+    async def prepare_voice() -> None:
+        nonlocal greeting_audio
+        if serve_static:
+            greeting_audio = await prepare_greeting_audio(speech_worker, greeting_dir)
+        if speech_worker.process is None and (not serve_static or greeting_audio is not None):
+            await speech_worker.warmup()
+
+    async def prepare_transcription() -> None:
+        try:
+            await asyncio.to_thread(warm_transcription)
+        except Exception as exc:
+            logging.getLogger('uvicorn.error').warning('음성 인식 예열 실패 type=%s', type(exc).__name__)
 
     def get_runtime() -> Runtime:
         with lock:
@@ -48,11 +70,18 @@ def create_app(runtime_factory: Callable[[], Runtime] | None = None) -> ChatbotA
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        if load_voice_settings().enable_tts_warmup and speech_worker.is_available():
-            await speech_worker.warmup()
+        settings = load_voice_settings()
+        warmups = []
+        if settings.enable_tts_warmup and speech_worker.is_available():
+            warmups.append(asyncio.create_task(prepare_voice()))
+        if settings.enable_stt_warmup:
+            warmups.append(asyncio.create_task(prepare_transcription()))
         try:
             yield
         finally:
+            for warmup in warmups:
+                warmup.cancel()
+            await asyncio.gather(*warmups, return_exceptions=True)
             try:
                 if 'runtime' in holder:
                     runtime = holder.pop('runtime')
@@ -73,6 +102,7 @@ def create_app(runtime_factory: Callable[[], Runtime] | None = None) -> ChatbotA
     app.include_router(message_router)
     app.include_router(tts_router)
     app.include_router(voice_router)
+    app.include_router(static_chat_router)
 
     @app.exception_handler(ServiceError)
     async def known(request,exc):
@@ -98,13 +128,27 @@ def create_app(runtime_factory: Callable[[], Runtime] | None = None) -> ChatbotA
     @app.get('/health', response_model=None)
     def health() -> HealthStatus:
         return app.get_runtime().health()
-    static_dir = Path(__file__).resolve().parent / 'static'
-    if (static_dir / 'index.html').is_file():
+    if serve_static and (directory / 'templates' / 'index.html').is_file():
+        templates = Jinja2Templates(directory=directory / 'templates')
         app.mount('/static', StaticFiles(directory=static_dir), name='static')
 
         @app.get('/', include_in_schema=False)
-        def index() -> FileResponse:
-            return FileResponse(static_dir / 'index.html')
+        def index(request: Request):
+            return templates.TemplateResponse(request, 'index.html', {
+                'version': app.version,
+                'call_greeting': GREETING_TEXT,
+                'speech_config': {
+                    'sampleRate': SAMPLE_RATE, 'maxSeconds': SPEECH_SECONDS,
+                    'silenceMs': 420, 'minSpeechMs': 200, 'preSpeechMs': 240,
+                    'chunkChars': 100,
+                },
+            })
+
+        @app.get('/greeting.wav', include_in_schema=False)
+        def greeting() -> FileResponse:
+            if greeting_audio is None:
+                raise HTTPException(404, '인사말 음성을 준비 중입니다.', headers={'Cache-Control': 'no-store'})
+            return FileResponse(greeting_dir / greeting_audio, media_type='audio/wav')
 
     return app
 
