@@ -111,3 +111,22 @@ PY
 | `CONFIG_INVALID` | 선택 변수의 숫자 형식과 허용 범위를 확인합니다. |
 | 모델 호출 시 연결 오류 | Ollama가 실행 중인지, `OLLAMA_BASE_URL`의 호스트와 포트가 올바른지 확인합니다. |
 | 모델을 찾을 수 없다는 오류 | `LLM_MODEL`이 `ollama list`에 표시되는 모델 이름과 태그에 정확히 일치하는지 확인합니다. |
+
+## 복지 검색 인덱스 구축
+
+복지 원본 테이블이 있는 PostgreSQL에 `vector`(pgvector)와 `pg_search`(ParadeDB)
+확장을 설치합니다. `shared_preload_libraries`에 `pg_search`를 추가한 뒤
+PostgreSQL을 재시작합니다.
+
+`.env`의 `EMBEDDING_MODEL`에 Hugging Face 모델 ID 또는 로컬 모델 경로를 지정합니다.
+아래 명령은 `DATABASE_URL`에 지정된 DB에서 중앙·지자체 복지 데이터를 검색 문서로
+만들고, 한국어 2글자 ngram BM25와 코사인 거리 HNSW 인덱스를 구축합니다.
+
+```sh
+uv run --extra rag python scripts/reindex_welfare.py
+```
+
+`--bm25-only`를 사용하면 임베딩 모델 의존성 없이 문서와 BM25 인덱스를 갱신할 수
+있습니다. `EMBEDDING_MODEL`을 비워도 동일하게 동작합니다. `--vector-only`는
+임베딩과 HNSW 인덱스를 갱신하며, `--device`로 임베딩 장치를 지정할 수 있습니다.
+복지 원본 데이터 또는 임베딩 모델을 변경한 뒤 같은 명령을 다시 실행합니다.
