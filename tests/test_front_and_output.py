@@ -987,6 +987,11 @@ def test_v23_langgraph_agents_and_json_policies() -> None:
         assert done_payload["ack"] == "네, 바로 확인해 드릴게요."
         assert done_payload["conversation_topic"]["title"] == "기초연금 지원 대상"
         assert "기초연금" in done_payload["conversation_topic"]["summary"]
+        from app.agents.output_node import _conversation_topic
+        explore = IntentAnalysisResult(cleaned_text="받을 수 있는 복지를 알려줘", intent="ask.explore", sentiment="neutral")
+        hits = [{"serv_nm": name} for name in ("노인맞춤돌봄서비스", "기초연금", "노인일자리")]
+        topic = _conversation_topic(explore, hits, "기초연금과 노인일자리를 확인할 수 있습니다.")
+        assert topic is not None and topic.title == "기초연금·노인일자리 추천"
         assert "무조건 받으실 수 있습니다" not in done_payload["answer"]
         assert "129" in done_payload["answer"]
         assert cs_ok.last_assistant_reply == done_payload["answer"]
