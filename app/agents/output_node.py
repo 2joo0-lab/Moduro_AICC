@@ -18,6 +18,7 @@ from langgraph.runtime import Runtime
 
 from app.agents.state import CounselState, TurnContext
 from app.guardrails import GuardrailError
+from app.rag.debug import record_payload
 from app.services.pipeline_router import finalize_assistant_output
 
 if TYPE_CHECKING:
@@ -67,6 +68,10 @@ def make_output_node(
                         ),
                     ]
                     async with asyncio.timeout(settings.llm_timeout_seconds):
+                        record_payload(
+                            "regeneration_prompt", "sent",
+                            messages=[{"role": message.type, "content": message.content} for message in regen_messages],
+                        )
                         regen = await model_factory().ainvoke(regen_messages)
                     regen_text = str(getattr(regen, "text", "") or getattr(regen, "content", "")).strip()
                     if regen_text:
