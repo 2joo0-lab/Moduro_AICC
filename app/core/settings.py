@@ -86,6 +86,7 @@ class Settings:
     db_timeout_ms: int = 10000
     voice: VoiceSettings = field(default_factory=VoiceSettings)
     embedding_model: str = ''
+    rag_search_debug: bool = False
 
     @property
     def llm_configured(self) -> bool:
@@ -129,6 +130,7 @@ def load_settings() -> Settings:
             db_timeout_ms=int(os.getenv('DB_TIMEOUT_MS', '10000')),
             voice=load_voice_settings(),
             embedding_model=os.getenv('EMBEDDING_MODEL', '').strip(),
+            rag_search_debug=os.getenv('RAG_SEARCH_DEBUG', 'false').strip().lower() == 'true',
         ).validate()
     except (ValueError, TypeError):
         raise ServiceError('CONFIG_INVALID') from None
