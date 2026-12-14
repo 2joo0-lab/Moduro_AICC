@@ -12,6 +12,7 @@ from contextlib import aclosing
 from typing import TYPE_CHECKING, Any
 
 from langchain.agents import create_agent
+from langchain.agents.middleware import wrap_model_call
 from langchain.messages import AIMessageChunk
 from langgraph.config import get_stream_writer
 from langgraph.runtime import Runtime
@@ -19,6 +20,7 @@ from langgraph.runtime import Runtime
 from app.agents.state import CounselState, TurnContext
 from app.guardrails import GuardrailError, check_stream_chunk, make_default_middlewares
 from app.policies.prompts import WELFARE_SYSTEM_PROMPT
+from app.rag.debug import record_payload
 
 if TYPE_CHECKING:
     from langchain_ollama import ChatOllama
@@ -27,6 +29,16 @@ if TYPE_CHECKING:
 
 # P8 2계층 기억: 최근 4턴(8메시지) 원문 + CallState 구조화 요약
 HISTORY_MESSAGES = 8
+
+
+@wrap_model_call
+async def trace_answer_prompt(request, handler):
+    messages = ([request.system_message] if request.system_message is not None else []) + request.messages
+    record_payload(
+        "answer_prompt", "sent",
+        messages=[{"role": message.type, "content": message.content} for message in messages],
+    )
+    return await handler(request)
 
 
 def build_system_prompt(
@@ -80,11 +92,14 @@ def make_answer_node(
         hold_output = False
 
         try:
+            middleware = make_default_middlewares(settings.max_conversation_messages)
+            if settings.rag_search_debug and settings.rag_search_debug_payloads:
+                middleware.append(trace_answer_prompt)
             agent = create_agent(
                 model=model_factory(),
                 tools=[],
                 system_prompt=effective_prompt,
-                middleware=make_default_middlewares(settings.max_conversation_messages),
+                middleware=middleware,
             )
             recent_history = list(ctx.history[-HISTORY_MESSAGES:])
             stream = agent.astream(
