@@ -3,7 +3,7 @@
 실행 흐름 (업무 흐름 정의서 v2.3):
     START → guard(P2/P3) ─┬─ 차단/명확위기/R9·R10 ────────────────────────────────→ END
                           └─ 통과 → intent(P4) → router(P5) ─┬─ 즉시응답(위기·이관·되묻기·종료) → END
-                                                             ├─ RAG(비분노) → ack(P6) → rag(P7) → answer(P8) → output(P9) → END
+                                                             ├─ RAG(비분노) → ack(P6) ∥ rag(P7) → answer(P8) → output(P9) → END
                                                              ├─ RAG(분노)   ──────────→ rag(P7) → answer(P8) → output(P9) → END
                                                              └─ 일반/공감   ────────────────────→ answer(P8) → output(P9) → END
 """
@@ -67,7 +67,7 @@ class CounselGraph:
         graph.add_conditional_edges("guard", self._after_guard, ["intent", END])
         graph.add_edge("intent", "router")
         graph.add_conditional_edges("router", self._after_router, ["ack", "rag", "answer", END])
-        graph.add_edge("ack", "rag")
+        # ack과 rag는 같은 스텝에서 실행된다. 다음 스텝은 두 노드가 끝난 후 시작한다.
         graph.add_conditional_edges("rag", self._after_rag, ["answer", "output"])
         graph.add_conditional_edges("answer", self._after_answer, ["output", END])
         graph.add_edge("output", END)
@@ -77,13 +77,13 @@ class CounselGraph:
     def _after_guard(state: CounselState) -> str:
         return END if state.get("blocked") else "intent"
 
-    def _after_router(self, state: CounselState) -> str:
+    def _after_router(self, state: CounselState) -> str | list[str]:
         decision = state.get("decision")
         if decision is None or not decision.should_call_agent:
             return END
         if decision.action.startswith("proceed_rag_"):
             if self.ack_agent is not None and decision.analysis.sentiment != "angry":
-                return "ack"
+                return ["ack", "rag"]
             return "rag"
         return "answer"
 
