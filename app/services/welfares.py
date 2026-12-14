@@ -16,6 +16,7 @@ from app.rag.debug import record, search_stage
 
 if TYPE_CHECKING:
     from app.core.settings import Settings
+    from app.rag.tools.hybrid import HybridWelfareSearch
     from app.repositories.welfares import WelfareRepository
     from app.schemas.intent import WelfareSlots
 
@@ -95,9 +96,12 @@ def _extract_search_tokens(
 
 # 복지서비스 조회·조합·근거 포맷 담당 서비스 (인수인계서 Service 계층)
 class WelfareService:
-    def __init__(self, repo: WelfareRepository, settings: Settings) -> None:
+    def __init__(
+        self, repo: WelfareRepository, settings: Settings, *, hybrid: HybridWelfareSearch | None = None,
+    ) -> None:
         self.repo = repo
         self.settings = settings
+        self.hybrid = hybrid
         self.lock = Lock()
         self.schema_verified = False
 
@@ -123,6 +127,11 @@ class WelfareService:
         query: str = "",
         limit: int = 3,
     ) -> list[dict[str, Any]]:
+        if self.hybrid is not None:
+            hits = self.hybrid.search(slots, query=query, limit=limit)
+            if hits is not None:
+                return hits
+
         try:
             with search_stage("schema_check"):
                 self.ensure_schema()
