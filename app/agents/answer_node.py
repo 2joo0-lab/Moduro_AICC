@@ -46,16 +46,16 @@ def build_system_prompt(
             context_sections.append(f"<call_state_summary>\n{state_summary}\n</call_state_summary>")
     if db_hits and rag_service is not None and hasattr(rag_service, "format_welfare_context"):
         context_sections.append(rag_service.format_welfare_context(db_hits))
-    if (
-        decision.analysis.standalone_query
-        and decision.analysis.standalone_query != decision.analysis.cleaned_text
-    ):
-        context_sections.append(f"[상담 맥락 기준 질의: {decision.analysis.standalone_query}]")
-    elif decision.analysis.intent == "ctrl.repeat" and call_state and call_state.last_assistant_reply:
+    if decision.analysis.intent == "ctrl.repeat" and call_state and call_state.last_assistant_reply:
         context_sections.append(
             f"[직전 안내 내용]\n{call_state.last_assistant_reply}\n"
             "위 내용을 더 쉽고 천천히 2~3문장으로 다시 설명해 주세요."
         )
+    elif (
+        decision.analysis.standalone_query
+        and decision.analysis.standalone_query != decision.analysis.cleaned_text
+    ):
+        context_sections.append(f"[상담 맥락 기준 질의: {decision.analysis.standalone_query}]")
     if decision.empathy_opening_hint:
         context_sections.append(f"[응대 톤 지시]\n{decision.empathy_opening_hint}")
 
