@@ -13,6 +13,7 @@ wheels/
 !.env.example
 
 outputs
+.rag-debug/
 
 # Voice / TTS local environments, models, and generated audio
 tts_worker/.venv/
