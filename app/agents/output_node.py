@@ -79,6 +79,8 @@ def make_output_node(
 
             final_answer = checked.text
             output_warnings = checked.warnings
+            if retrieval_failure := state.get("retrieval_failure"):
+                output_warnings.append(retrieval_failure)
             if decision.coexisting_local_hint and decision.coexisting_local_hint not in final_answer:
                 if len(final_answer) + len(decision.coexisting_local_hint) + 1 <= 260:
                     final_answer = f"{final_answer} {decision.coexisting_local_hint}"
@@ -88,7 +90,9 @@ def make_output_node(
             if decision.pii_notice and decision.pii_notice not in final_answer:
                 final_answer = f"{final_answer} {decision.pii_notice}"
 
-            if final_answer != raw_answer and final_answer.startswith(raw_answer):
+            if retrieval_failure:
+                writer({"type": "delta", "text": final_answer})
+            elif final_answer != raw_answer and final_answer.startswith(raw_answer):
                 suffix = final_answer[len(raw_answer):]
                 if suffix:
                     writer({"type": "delta", "text": suffix})
