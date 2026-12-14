@@ -129,9 +129,13 @@ class MessageRepository:
     ) -> None:
         query = update(Conversation).where(Conversation.id == conversation_id).values(updated_at=func.now())
         if topic is not None:
+            legacy_auto_title = (
+                (Conversation.title == "복지제도 추천")
+                & Conversation.summary.startswith("복지제도 추천. 검색 근거:")
+            )
             query = query.where(Conversation.deleted_at.is_(None)).values(
                 title=case(
-                    (func.nullif(func.btrim(Conversation.title), "").is_(None), topic.title),
+                    (func.nullif(func.btrim(Conversation.title), "").is_(None) | legacy_auto_title, topic.title),
                     else_=Conversation.title,
                 ),
                 summary=topic.summary,
