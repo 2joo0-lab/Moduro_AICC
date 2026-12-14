@@ -15,6 +15,7 @@ from app.agents.state import CounselState, TurnContext
 from app.guardrails import GuardrailError
 from app.rag.debug import record_payload
 from app.schemas.call_state import CallState
+from app.schemas.intent import birth_year_age_question
 from app.services.intent_service import IntentService
 from app.services.pipeline_router import UNKNOWN_REPLY_RE, _run_safety_gate
 
@@ -67,6 +68,14 @@ def make_guard_node(intent_service: IntentService):
                 "decision": early,
                 "final_answer": reply,
             }
+
+        if age := birth_year_age_question(cleaned_text):
+            reply = age.explanation
+            call_state.last_assistant_reply = reply
+            record_payload("age_calculation", "completed", reference_year=age.reference_year)
+            writer({"type": "delta", "text": reply})
+            writer({"type": "final", "answer": reply})
+            return {"cleaned_text": cleaned_text, "blocked": True, "final_answer": reply}
 
         # 원칙 3: 직전 되묻기에 '모름'으로 답한 슬롯은 unknown 확정 처리
         if call_state is not None and call_state.last_missing_slots and UNKNOWN_REPLY_RE.search(cleaned_text):
