@@ -18,6 +18,7 @@ from app.guardrails import GuardrailError
 from app.schemas.agent import AskResponse, Validation
 from app.schemas.call_state import CallState
 from app.schemas.intent import WelfareSlots
+from app.services.ack_agent import AckAgent
 from app.services.chat import sse_event
 from app.services.errors import ServiceError, llm_error, safe_diagnostic
 from app.services.intent_service import IntentService
@@ -40,28 +41,32 @@ class AgentService:
         model_factory: Callable[[], ChatOllama] | None = None,
         *,
         intent_service: IntentService | None = None,
+        ack_agent: AckAgent | None = None,
     ) -> None:
         self.settings = settings
         self.repo = repo
         self.rag_service = rag_service
         self.model_factory = model_factory or (lambda: make_model(self.settings))
         self.intent_service = intent_service or IntentService(self.settings)
+        self.ack_agent = ack_agent or AckAgent(self.settings)
         self.counsel_graph = CounselGraph(
             self.settings,
             intent_service=self.intent_service,
             rag_service=self.rag_service,
             model_factory=self.model_factory,
+            ack_agent=self.ack_agent,
         )
         self._compiled_graph = self.counsel_graph.compile()
 
     # 최종 응답을 AskResponse 계약에 맞춰 SSE done 이벤트로 직렬화
-    def _done_event(self, request_id: str, answer: str, meter: Meter) -> str:
+    def _done_event(self, request_id: str, answer: str, meter: Meter, ack: str | None = None) -> str:
         response = AskResponse(
             request_id=request_id,
             status="completed" if answer.strip() else "incomplete",
             answer=answer,
             validation=Validation(citations_match_context=True, required_tools_observed=True),
             latency_ms=meter.summary()["latency_ms"],
+            ack=ack,
         )
         return sse_event("done", response.model_dump(mode="json"))
 
@@ -88,6 +93,7 @@ class AgentService:
         )
 
         final_event: dict[str, Any] | None = None
+        ack_text: str | None = None
         try:
             stream = self._compiled_graph.astream(
                 initial_state(),
@@ -96,14 +102,17 @@ class AgentService:
             )
             async with aclosing(stream) as events:
                 async for event in events:
-                    if event["type"] == "delta":
+                    if event["type"] == "ack":
+                        ack_text = event["text"]
+                        yield sse_event("ack", {"text": event["text"], "kind": event["kind"]})
+                    elif event["type"] == "delta":
                         yield sse_event("delta", {"text": event["text"]})
                     elif event["type"] == "final":
                         final_event = event
         except GuardrailError as exc:
             message = str(exc)
             yield sse_event("delta", {"text": message})
-            yield self._done_event(request_id, message, meter)
+            yield self._done_event(request_id, message, meter, ack_text)
             return
         except Exception as exc:
             error = llm_error(exc)
@@ -115,4 +124,9 @@ class AgentService:
             yield sse_event("error", ServiceError("INTERNAL_ERROR", "internal_error").envelope())
             return
 
-        yield self._done_event(request_id, final_event.get("answer", ""), meter)
+        yield self._done_event(
+            request_id,
+            final_event.get("answer", ""),
+            meter,
+            final_event.get("ack", ack_text),
+        )

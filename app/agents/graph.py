@@ -1,10 +1,11 @@
 """복지 상담 LangGraph 오케스트레이션 그래프 조립 (`app/agents/graph.py`).
 
 실행 흐름 (업무 흐름 정의서 v2.3):
-    START → guard(P2/P3) ─┬─ 차단/명확위기/R9·R10 ─────────────────────→ END
+    START → guard(P2/P3) ─┬─ 차단/명확위기/R9·R10 ────────────────────────────────→ END
                           └─ 통과 → intent(P4) → router(P5) ─┬─ 즉시응답(위기·이관·되묻기·종료) → END
-                                                             ├─ RAG 필요 → rag(P7) → answer(P8) → output(P9) → END
-                                                             └─ 일반/공감 ────────→ answer(P8) → output(P9) → END
+                                                             ├─ RAG(비분노) → ack(P6) → rag(P7) → answer(P8) → output(P9) → END
+                                                             ├─ RAG(분노)   ──────────→ rag(P7) → answer(P8) → output(P9) → END
+                                                             └─ 일반/공감   ────────────────────→ answer(P8) → output(P9) → END
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 from langgraph.graph import END, START, StateGraph
 
+from app.agents.ack_node import make_ack_node
 from app.agents.answer_node import make_answer_node
 from app.agents.guard_node import make_guard_node
 from app.agents.intent_node import make_intent_node
@@ -29,6 +31,7 @@ if TYPE_CHECKING:
     from langgraph.graph.state import CompiledStateGraph
 
     from app.core.settings import Settings
+    from app.services.ack_agent import AckAgent
 
 
 class CounselGraph:
@@ -41,11 +44,13 @@ class CounselGraph:
         intent_service: IntentService,
         rag_service: Any,
         model_factory: Callable[[], ChatOllama],
+        ack_agent: AckAgent | None = None,
     ) -> None:
         self.settings = settings
         self.intent_service = intent_service
         self.rag_service = rag_service
         self.model_factory = model_factory
+        self.ack_agent = ack_agent
         self.builder = self._build()
 
     def _build(self) -> StateGraph:
@@ -53,6 +58,7 @@ class CounselGraph:
         graph.add_node("guard", make_guard_node(self.intent_service))
         graph.add_node("intent", make_intent_node(self.intent_service))
         graph.add_node("router", make_router_node(self.intent_service))
+        graph.add_node("ack", make_ack_node(self.ack_agent))
         graph.add_node("rag", make_rag_node(self.rag_service))
         graph.add_node("answer", make_answer_node(self.settings, self.model_factory, self.rag_service))
         graph.add_node("output", make_output_node(self.settings, self.model_factory))
@@ -60,7 +66,8 @@ class CounselGraph:
         graph.add_edge(START, "guard")
         graph.add_conditional_edges("guard", self._after_guard, ["intent", END])
         graph.add_edge("intent", "router")
-        graph.add_conditional_edges("router", self._after_router, ["rag", "answer", END])
+        graph.add_conditional_edges("router", self._after_router, ["ack", "rag", "answer", END])
+        graph.add_edge("ack", "rag")
         graph.add_edge("rag", "answer")
         graph.add_conditional_edges("answer", self._after_answer, ["output", END])
         graph.add_edge("output", END)
@@ -70,12 +77,13 @@ class CounselGraph:
     def _after_guard(state: CounselState) -> str:
         return END if state.get("blocked") else "intent"
 
-    @staticmethod
-    def _after_router(state: CounselState) -> str:
+    def _after_router(self, state: CounselState) -> str:
         decision = state.get("decision")
         if decision is None or not decision.should_call_agent:
             return END
         if decision.action.startswith("proceed_rag_"):
+            if self.ack_agent is not None and decision.analysis.sentiment != "angry":
+                return "ack"
             return "rag"
         return "answer"
 

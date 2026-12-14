@@ -101,14 +101,17 @@ def make_output_node(
         if ctx.call_state is not None:
             ctx.call_state.last_assistant_reply = final_answer
 
+        ack_text = state.get("ack_text")
         if decision.turn_trace is not None:
             decision.turn_trace["output_warnings"] = output_warnings
+            decision.turn_trace["ack_sent"] = bool(ack_text)
             decision.turn_trace["total_latency_ms"] = ctx.meter.summary()["latency_ms"]
             logger.info("turn_trace_done %s", decision.turn_trace)
 
         writer({
             "type": "final",
             "answer": final_answer,
+            "ack": ack_text,
             "route": decision.route,
             "exit_code": decision.exit_code,
             "decision": decision,

@@ -108,7 +108,7 @@ def make_answer_node(
             message = str(exc)
             prefix = "\n\n" if parts else ""
             writer({"type": "delta", "text": f"{prefix}{message}"})
-            writer({"type": "final", "answer": message, "decision": decision})
+            writer({"type": "final", "answer": message, "ack": state.get("ack_text"), "decision": decision})
             return {
                 "effective_system_prompt": effective_prompt,
                 "blocked": True,

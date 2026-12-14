@@ -28,7 +28,8 @@ class CounselState(TypedDict, total=False):
     analysis: IntentAnalysisResult | None
     decision: RouteDecision | None
 
-    # P7 RAG 근거 검색 결과
+    # P6 선응답 · P7 RAG 근거 검색 결과
+    ack_text: str | None
     db_hits: list[dict[str, Any]]
     allowed_source_ids: set[str] | None
 
@@ -61,6 +62,7 @@ def initial_state() -> CounselState:
         "early_decision": None,
         "analysis": None,
         "decision": None,
+        "ack_text": None,
         "db_hits": [],
         "allowed_source_ids": None,
         "effective_system_prompt": "",
