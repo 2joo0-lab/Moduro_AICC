@@ -44,28 +44,37 @@ TOPIC_LABELS = {
 }
 
 
-def _conversation_topic(analysis: IntentAnalysisResult, hits: list[dict[str, Any]]) -> ConversationTopic | None:
+def _conversation_topic(
+    analysis: IntentAnalysisResult, hits: list[dict[str, Any]], answer: str,
+) -> ConversationTopic | None:
     names = list(dict.fromkeys(name for hit in hits if (name := " ".join((hit.get("serv_nm") or "").split()))))
     if not names:
         return None
 
+    compact_answer = "".join(answer.split())
+    mentioned = [name for name in names if name.replace(" ", "") in compact_answer]
     program = (analysis.slots.service_name or "").replace(" ", "")
     requested = next((name for name in names if program and program in name.replace(" ", "")), "")
     keywords = extract_search_topic_keywords(analysis.cleaned_text)
-    if requested:
+    purpose = TOPIC_LABELS.get(analysis.intent, "상담")
+    if analysis.intent == "ask.explore" and not requested:
+        recommendations = mentioned or names
+        purpose = "추천"
+        subject = "·".join(recommendations[:2])
+        if len(subject) + len(purpose) + 1 > 60 and len(recommendations) > 1:
+            suffix = f" 외 {len(recommendations) - 1}건"
+            subject = recommendations[0][:59 - len(suffix) - len(purpose)] + suffix
+    elif requested:
         subject = requested
     elif "수술" in keywords:
         subject = "수술비 지원"
     elif "의료비" in keywords:
         subject = "의료비 지원"
-    elif len(names) == 1:
-        subject = names[0]
     else:
-        subject = "복지제도"
+        subject = (mentioned or names)[0]
 
-    purpose = TOPIC_LABELS.get(analysis.intent, "추천" if subject == "복지제도" else "상담")
     return ConversationTopic(
-        title=f"{subject} {purpose}"[:60],
+        title=f"{subject[:59 - len(purpose)].rstrip()} {purpose}",
         summary=f"{subject} {purpose}. 검색 근거: {', '.join(names)}"[:400],
     )
 
@@ -167,7 +176,7 @@ def make_output_node(
             "exit_code": decision.exit_code,
             "decision": decision,
             "conversation_topic": (
-                _conversation_topic(decision.analysis, state.get("db_hits", []))
+                _conversation_topic(decision.analysis, state.get("db_hits", []), final_answer)
                 if final_answer.strip() and "blocked_by_output_guard" not in output_warnings else None
             ),
         })
