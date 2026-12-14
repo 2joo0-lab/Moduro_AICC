@@ -87,6 +87,7 @@ class Settings:
     voice: VoiceSettings = field(default_factory=VoiceSettings)
     embedding_model: str = ''
     rag_search_debug: bool = False
+    rag_search_debug_payloads: bool = False
     rag_search_mode: str = 'hybrid'
     reranker_model: str = ''
     rerank_batch_size: int = 2
@@ -139,6 +140,7 @@ def load_settings() -> Settings:
             voice=load_voice_settings(),
             embedding_model=os.getenv('EMBEDDING_MODEL', '').strip(),
             rag_search_debug=os.getenv('RAG_SEARCH_DEBUG', 'false').strip().lower() == 'true',
+            rag_search_debug_payloads=os.getenv('RAG_SEARCH_DEBUG_PAYLOADS', 'false').strip().lower() == 'true',
             rag_search_mode=os.getenv('RAG_SEARCH_MODE', 'hybrid').strip().lower(),
             reranker_model=os.getenv('RERANKER_MODEL', '').strip(),
             rerank_batch_size=int(os.getenv('RERANK_BATCH_SIZE', '2')),
