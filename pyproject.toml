@@ -16,6 +16,14 @@ dependencies = [
     "python-dotenv>=1.2.4",
     "sqlalchemy>=2.1.10",
     "uvicorn",
+    "websockets",
+]
+
+[project.optional-dependencies]
+voice = [
+    "numpy>=2.0",
+    "silero-vad>=6.3",
+    "transformers[audio,torch]",
 ]
 
 [project.scripts]
