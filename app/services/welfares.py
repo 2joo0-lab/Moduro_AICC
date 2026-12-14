@@ -13,6 +13,7 @@ from threading import Lock
 from typing import TYPE_CHECKING, Any
 
 from app.rag.debug import record, search_stage
+from app.services.errors import ServiceError
 
 if TYPE_CHECKING:
     from app.core.settings import Settings
@@ -130,6 +131,17 @@ class WelfareService:
         if self.hybrid is not None:
             hits = self.hybrid.search(slots, query=query, limit=limit)
             if hits is not None:
+                if hits:
+                    urls = {}
+                    try:
+                        urls = self.repo.policy_urls(
+                            [hit["serv_id"] for hit in hits if hit["source"] == "중앙부처"],
+                            [hit["serv_id"] for hit in hits if hit["source"] == "지자체"],
+                        )
+                    except ServiceError as exc:
+                        record("policy_url_lookup", "failed", error=type(exc).__name__)
+                    for hit in hits:
+                        hit["url"] = urls.get((hit["source"], hit["serv_id"]))
                 return hits
 
         try:
@@ -229,6 +241,7 @@ class WelfareService:
             "source": "중앙부처",
             "serv_id": r["serv_id"],
             "serv_nm": r["serv_nm"],
+            "url": (r.get("serv_dtl_link") or "").strip() or None,
             "org": r["jur_mnof_nm"] or "중앙부처",
             "region": "전국",
             "contact": r["contact"] or "129",
@@ -245,6 +258,7 @@ class WelfareService:
             "source": "지자체",
             "serv_id": r["serv_id"],
             "serv_nm": r["serv_nm"],
+            "url": (r.get("serv_dtl_link") or "").strip() or None,
             "org": r["biz_chr_dept_nm"] or f"{r['ctpv_nm'] or ''} {r['sgg_nm'] or ''}".strip(),
             "region": f"{r['ctpv_nm'] or ''} {r['sgg_nm'] or '광역'}".strip(),
             "contact": _extract_detail_contact(r["extra_detail"]) or "관할 주민센터 또는 129",
