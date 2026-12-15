@@ -24,5 +24,6 @@ tts_worker/ref/ref.txt
 ref.wav
 ref.txt
 app/static/audio/greeting-*.wav
+app/static/audio/wait-*.wav
 tests/voice_demo/audio/greeting-*.wav
 models/
