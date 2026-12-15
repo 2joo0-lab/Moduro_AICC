@@ -9,6 +9,7 @@ import logging
 import os
 import subprocess
 import wave
+from tempfile import TemporaryDirectory
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
@@ -77,7 +78,7 @@ class SpeechWorker:
 
     async def warmup(self) -> None:
         try:
-            async with self.stream("네.", request=None, streaming=False) as (_, frames):
+            async with self.stream("네, 확인했습니다.", request=None, streaming=True) as (_, frames):
                 async for _ in frames:
                     pass
         except HTTPException:
@@ -154,26 +155,85 @@ def _greeting_fingerprint(text: str) -> str:
     return digest.hexdigest()[:12]
 
 
-# 첫 화면 인사말을 한 번만 합성해 정적 WAV로 저장하고 파일 이름을 반환한다 (실패하면 None, 화면은 글자만 표시).
+def _prefix(text: str) -> str:
+    return "greeting" if text == GREETING_TEXT else "wait"
+
+
+def _windows_name(text: str) -> str:
+    return f"{_prefix(text)}-windows-{hashlib.sha256(text.encode()).hexdigest()[:12]}.wav"
+
+
+def cached_greeting(directory: Path, text: str = GREETING_TEXT) -> Path | None:
+    # Never reuse a different script or override a matching call-center voice.
+    for name in (f"{_prefix(text)}-{_greeting_fingerprint(text)}.wav", _windows_name(text)):
+        path = directory / name
+        if path.is_file():
+            return path
+    return None
+
+
+def prepare_windows_greeting(directory: Path, text: str = GREETING_TEXT) -> Path | None:
+    """Generate a fixed prompt locally when the custom worker is unavailable."""
+    if os.name != "nt":
+        return None
+    path = directory / _windows_name(text)
+    if path.is_file():
+        return path
+    script = """
+    $ErrorActionPreference = 'Stop'
+    Add-Type -AssemblyName System.Speech
+    $voice = New-Object System.Speech.Synthesis.SpeechSynthesizer
+    try {
+        $korean = $voice.GetInstalledVoices() | Where-Object {
+            $_.Enabled -and $_.VoiceInfo.Culture.Name -eq 'ko-KR'
+        } | Select-Object -First 1
+        if (!$korean) { throw 'No Korean desktop voice installed' }
+        $voice.SelectVoice($korean.VoiceInfo.Name)
+        $voice.SetOutputToWaveFile($env:GREETING_PATH)
+        $voice.Speak($env:GREETING_LINE)
+    } finally { $voice.Dispose() }
+    """
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=directory) as tmp:
+            output = Path(tmp).resolve() / "opening.wav"
+            subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                env={**os.environ, "GREETING_PATH": str(output), "GREETING_LINE": text.replace("AI", "에이아이")},
+                creationflags=subprocess.CREATE_NO_WINDOW, check=True, timeout=15,
+            )
+            with wave.open(str(output), "rb") as wav:
+                if not wav.getnframes():
+                    raise ValueError("empty greeting")
+            os.replace(output, path)
+        logger.info("Windows 한국어 고정 안내 음성 생성 완료: %s", path.name)
+        return path
+    except (OSError, subprocess.SubprocessError, wave.Error, EOFError, ValueError) as exc:
+        logger.warning("Windows 고정 안내 음성 생성 실패 type=%s", type(exc).__name__)
+        return None
+
+
+# 콜센터 음성 캐시는 인사 문구와 참조 음성, 어댑터가 같을 때만 재사용한다.
 async def prepare_greeting_audio(worker: SpeechWorker, directory: Path, text: str = GREETING_TEXT) -> str | None:
-    name = f"greeting-{_greeting_fingerprint(text)}.wav"
+    name = f"{_prefix(text)}-{_greeting_fingerprint(text)}.wav"
     path = directory / name
     if not path.is_file():
         try:
             async with worker.stream(text, request=None, streaming=False) as (rate, frames):
                 pcm = b"".join([frame async for frame in frames])
             directory.mkdir(parents=True, exist_ok=True)
-            temporary = path.with_suffix(".tmp")
-            with wave.open(str(temporary), "wb") as wav:
-                wav.setparams((1, 2, rate, 0, "NONE", "not compressed"))
-                wav.writeframes(pcm)
-            os.replace(temporary, path)
+            with TemporaryDirectory(dir=directory) as tmp:
+                temporary = Path(tmp) / "line.wav"
+                with wave.open(str(temporary), "wb") as wav:
+                    wav.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+                    wav.writeframes(pcm)
+                os.replace(temporary, path)
         except (HTTPException, OSError) as exc:
-            logger.warning("인사말 음성 합성 실패 type=%s. 첫 화면 인사말은 글자로만 표시합니다.", type(exc).__name__)
+            logger.warning("콜센터 고정 안내 음성 합성 실패 type=%s", type(exc).__name__)
             return None
-        logger.info("인사말 음성 생성 완료: %s", name)
-    for old in directory.glob("greeting-*.wav"):
-        if old != path:
+        logger.info("고정 안내 음성 생성 완료: %s", name)
+    for old in directory.glob(f"{_prefix(text)}-*.wav"):
+        if old != path and not old.name.startswith(f"{_prefix(text)}-windows-"):
             with suppress(OSError):
                 old.unlink()
     return name
