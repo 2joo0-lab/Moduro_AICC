@@ -168,7 +168,7 @@ def build_unified_system_prompt(policy: dict = POLICY) -> str:
         "- frustrated: 답답함·짜증·제도/상황 불만('나라가 해준 게 뭐가 있어!', '왜 이렇게 복잡해') 또는 겉은 칭찬 같지만 빈정거리는 비꼬기/반어('하이고 거 참 대단히 잘나셨네요~^^', '참 대단하시네요')",
         "- angry: 욕설·폭언·책임자 요구·챗봇 비하 및 거부('이 챗봇 쓸모없네', '칭찬인줄아네 확 씨', '책임자 바꿔')",
         "",
-        "[3. 슬롯(slots) 추출 — 발화에 없는 정보는 추측하지 말고 null 또는 []]",
+        "[3. 슬롯(slots) 추출 — 발화에 없는 정보는 추측하지 말고 해당 키를 생략]",
         f"- life_cycle: {', '.join(cat['life_cycle'])} 중 1개",
         f"- age_band: {', '.join(cat['age_band'])} 중 1개",
         f"- household_type: {', '.join(cat['household_type'])} 중 해당 항목",
@@ -192,7 +192,7 @@ def build_unified_system_prompt(policy: dict = POLICY) -> str:
         "- 지자체·우리 동네·시청 지원금을 묻는데 지역(시/도 또는 시/군/구)이 없으면 true.",
         "- 특정 제도의 자격·금액을 묻는데 대상 제도명이 전혀 없으면 true.",
         "- 반대로 '청년정책 뭐 있나요?', '서울 주거 복지 알려줘', '장애인 일자리 추천해줘'처럼 조건이 하나라도 명확하면 반드시 false.",
-        "- needs_followup=true일 때만 followup_question에 부족한 1개 정보만 친절하게 묻는 짧은 1문장 작성 (false면 null).",
+        "- needs_followup=true일 때만 followup_question에 부족한 1개 정보만 친절하게 묻는 짧은 1문장 작성 (false면 해당 키 생략).",
         "반드시 지정된 JSON 스키마로만 답하세요.",
     ])
     return "\n".join(lines)
