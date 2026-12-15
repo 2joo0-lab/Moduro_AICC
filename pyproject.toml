@@ -8,8 +8,10 @@ authors = [
 ]
 requires-python = ">=3.13"
 dependencies = [
+    "bm25s>=0.3.17",
     "fastapi",
     "jinja2>=3.1.6",
+    "kiwipiepy>=0.26.0",
     "langchain>=1.5.2",
     "langchain-ollama",
     "psycopg[binary]>=3.3.9",
