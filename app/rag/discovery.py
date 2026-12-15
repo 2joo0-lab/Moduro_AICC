@@ -6,6 +6,7 @@ from typing import Any
 
 from starlette.concurrency import run_in_threadpool
 
+from app.rag.age_filter import age_conflict, applicant_age
 from app.rag.debug import record_payload, search_stage
 from app.schemas.call_state import ServiceChoices
 from app.schemas.intent import IntentAnalysisResult
@@ -81,7 +82,8 @@ async def find_services(service: Any, analysis: IntentAnalysisResult) -> tuple[t
         focus = await run_in_threadpool(KeywordFocus.from_analysis, analysis)
         if not focus.groups:
             return (), focus
-        senior = slots.life_cycle == "노년"
+        age = applicant_age(analysis)
+        senior = age[0] >= 65 if age else slots.life_cycle == "노년"
         query = focus.enrich(analysis.standalone_query or analysis.cleaned_text)
         if senior:
             query += " 노인 어르신"
@@ -90,10 +92,14 @@ async def find_services(service: Any, analysis: IntentAnalysisResult) -> tuple[t
             hits = await run_in_threadpool(service.search_welfare, focus.search_slots(slots), query=query, limit=12)
             result["hit_count"] = len(hits)
             result["keyword_count"] = len(focus.groups)
+            result["age_excluded"] = 0
             ranked = {}
             for hit in hits:
                 name = (hit.get("serv_nm") or "").strip()
                 if not name or not hit.get("serv_id") or len(name) > 100:
+                    continue
+                if age_conflict(age, hit):
+                    result["age_excluded"] += 1
                     continue
                 if senior and any(word in name for word in ("미숙아", "신생아", "영유아", "선천성이상아")):
                     continue
