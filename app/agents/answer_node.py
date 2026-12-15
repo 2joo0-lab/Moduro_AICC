@@ -69,6 +69,12 @@ def build_system_prompt(
         and decision.analysis.standalone_query != decision.analysis.cleaned_text
     ):
         context_sections.append(f"[상담 맥락 기준 질의: {decision.analysis.standalone_query}]")
+    if "수술" in decision.analysis.cleaned_text:
+        context_sections.append(
+            "[수술 지원 문의] 관련 사업을 찾은 것만으로 수술 종류, 나이, 지원 자격을 단정하지 마세요. "
+            "이미 수술받았다고 했다면 사후 신청 가능 여부와 사전 신청 요건을 근거에서 먼저 확인하고, "
+            "근거에 없는 소급 지원 여부는 확인이 필요하다고 안내하세요."
+        )
     if decision.empathy_opening_hint:
         context_sections.append(f"[응대 톤 지시]\n{decision.empathy_opening_hint}")
     if age := birth_year_age(decision.analysis.cleaned_text):
@@ -95,6 +101,12 @@ def make_answer_node(
         assert decision is not None
 
         effective_prompt = build_system_prompt(state, ctx, rag_service)
+        if ctx.call_mode:
+            effective_prompt += (
+                "\n\n[전화 상담] 화면 없이 듣는 분께 말하듯 쉬운 존댓말을 쓰세요. "
+                "핵심 답부터 짧게 말씀드리고, 금액이나 자격의 중요한 조건은 생략하지 마세요. "
+                "표, 마크다운, 긴 주소나 링크를 읽지 말고 한 번에 한 가지씩 물어보세요."
+            )
         parts: list[str] = []
         hold_output = False
 
