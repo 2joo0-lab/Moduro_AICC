@@ -63,14 +63,14 @@ class MessageService:
 
     async def generate(
         self, conversation_id: UUID, token: str, *, content: str | None = None,
-        regenerate_id: UUID | None = None,
+        regenerate_id: UUID | None = None, call_mode: bool = False,
     ) -> MessageGenerationResponse:
-        user, assistant, task = await self._start(conversation_id, token, content, regenerate_id)
+        user, assistant, task = await self._start(conversation_id, token, content, regenerate_id, call_mode=call_mode)
         return await self._result(conversation_id, user, assistant, task)
 
     async def stream(
         self, conversation_id: UUID, token: str, *, content: str | None = None,
-        regenerate_id: UUID | None = None,
+        regenerate_id: UUID | None = None, call_mode: bool = False,
     ) -> AsyncIterator[str]:
         queue: asyncio.Queue[str] = asyncio.Queue()
         connected = True
@@ -79,7 +79,7 @@ class MessageService:
             if connected:
                 queue.put_nowait(event)
 
-        user, assistant, task = await self._start(conversation_id, token, content, regenerate_id, emit)
+        user, assistant, task = await self._start(conversation_id, token, content, regenerate_id, emit, call_mode=call_mode)
 
         async def events() -> AsyncIterator[str]:
             nonlocal connected
@@ -120,12 +120,13 @@ class MessageService:
     async def _start(
         self, conversation_id: UUID, token: str, content: str | None,
         regenerate_id: UUID | None, emit: Callable[[str], None] | None = None,
+        *, call_mode: bool = False,
     ) -> tuple[MessageResponse, MessageResponse, asyncio.Task[MessageResponse]]:
         user, assistant = await run_in_threadpool(
             self.repo.start, conversation_id, _hash_token(token), content, regenerate_id,
         )
         task = asyncio.create_task(self._generate(
-            conversation_id, user, assistant, emit, update_topic=regenerate_id is None,
+            conversation_id, user, assistant, emit, update_topic=regenerate_id is None, call_mode=call_mode,
         ))
         self._tasks[assistant.id] = (conversation_id, task)
         task.add_done_callback(lambda finished: self._forget(assistant.id, finished))
@@ -157,7 +158,7 @@ class MessageService:
     async def _generate(
         self, conversation_id: UUID, user: MessageResponse, assistant: MessageResponse,
         emit: Callable[[str], None] | None,
-        *, update_topic: bool = True,
+        *, update_topic: bool = True, call_mode: bool = False,
     ) -> MessageResponse:
         started = await run_in_threadpool(
             self.repo.transition, conversation_id, assistant.id, MessageStatus.PROCESSING,
@@ -168,7 +169,7 @@ class MessageService:
         try:
             history = await run_in_threadpool(self.repo.history, conversation_id, user.sequence_no)
             call_state = self._get_or_init_call_state(conversation_id, history)
-            response = await self._answer(user, assistant, history, call_state, emit)
+            response = await self._answer(user, assistant, history, call_state, emit, call_mode=call_mode)
         except Exception as exc:
             failed = await run_in_threadpool(
                 self.repo.transition, conversation_id, assistant.id, MessageStatus.FAILED,
@@ -185,9 +186,11 @@ class MessageService:
     async def _answer(
         self, user: MessageResponse, assistant: MessageResponse, history: list[tuple[str, str]],
         call_state: CallState, emit: Callable[[str], None] | None,
+        *, call_mode: bool = False,
     ) -> AskResponse:
         async with aclosing(self.agent.ask(
             user.content or '', request_id=str(assistant.id), history=history, call_state=call_state,
+            call_mode=call_mode,
         )) as events:
             async for event in events:
                 name, _, payload = event.partition('\ndata: ')
