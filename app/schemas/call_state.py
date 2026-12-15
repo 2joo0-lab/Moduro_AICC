@@ -123,12 +123,19 @@ class TurnTrace(BaseModel):
     slots_after: dict = Field(default_factory=dict)
     slot_states: dict[str, SlotStatus] = Field(default_factory=dict)
     missing_slots: list[str] = Field(default_factory=list)
+    candidate_services: list[str] = Field(default_factory=list)
     output_warnings: list[str] = Field(default_factory=list)
     analysis_latency_ms: float = 0.0
     total_latency_ms: float = 0.0
 
 
 # 한 통화(대화 세션) 전체의 안전 잠금·감정·실패·슬롯 상태를 누적 관리하는 상태 모델
+class ServiceChoices(BaseModel):
+    turn_id: int
+    intent: Literal["ask.amount", "ask.eligibility"]
+    names: list[str]
+
+
 class CallState(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -153,6 +160,7 @@ class CallState(BaseModel):
     last_escalation_rule: Optional[EscalationRule] = None
     clarify_count: int = 0
     last_missing_slots: list[str] = Field(default_factory=list)
+    service_choices: ServiceChoices | None = None
     slots: WelfareSlots = Field(default_factory=WelfareSlots)
     slot_states: dict[str, SlotStatus] = Field(default_factory=dict)
     pending_intents: list[str] = Field(default_factory=list)
@@ -172,6 +180,8 @@ class CallState(BaseModel):
     # 새 턴 시작 시 턴 번호를 1 증가시켜 반환
     def next_turn(self) -> int:
         self.turn_id += 1
+        if self.service_choices and self.service_choices.turn_id != self.turn_id - 1:
+            self.service_choices = None
         return self.turn_id
 
     # 값이 채워진 슬롯만 간결한 dict로 반환
@@ -217,6 +227,7 @@ class CallState(BaseModel):
 
     # 새 복지 주제로 전환 시 대상자 프로필은 유지하고 용건 슬롯·재질문·대화 정체 카운트만 초기화
     def reset_topic_slots(self) -> None:
+        self.service_choices = None
         self.slots = self.slots.model_copy(
             update={
                 "service_name": None,
