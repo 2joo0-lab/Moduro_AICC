@@ -88,6 +88,7 @@ class AgentService:
         history: Sequence[tuple[str, str]] = (),
         prev_slots: WelfareSlots | None = None,
         call_state: CallState | None = None,
+        call_mode: bool = False,
     ) -> AsyncGenerator[str, None]:
         request_id = request_id or str(uuid4())
         meter = meter or Meter(self.settings)
@@ -98,6 +99,7 @@ class AgentService:
             history=history,
             prev_slots=prev_slots,
             call_state=call_state,
+            call_mode=call_mode,
         )
 
         final_event: dict[str, Any] | None = None
