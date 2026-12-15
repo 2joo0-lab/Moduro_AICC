@@ -37,6 +37,7 @@ AckKind = Literal["greeting", "thanks", "closing", "empathy", "apology", "wait"]
 # 새 용건 없이 인사·감사·작별만 한 유형. 발화 분석도 chitchat이면 선응답만으로 턴을 마친다.
 CLOSING_KINDS = frozenset({"greeting", "thanks", "closing"})
 
+CALL_WAIT_TEXT = "네, 선생님. 잠시 기다려 주시겠어요?"
 FALLBACK_ACKS: dict[str, str] = {
     "greeting": "네, 안녕하세요, 고객님. 무엇을 도와드릴까요?",
     "thanks": "별말씀을요. 도움이 되셨다니 다행이에요.",
