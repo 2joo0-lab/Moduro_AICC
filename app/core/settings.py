@@ -18,6 +18,7 @@ DEFAULT_STT_MODEL = "CohereLabs/cohere-transcribe-2.0-nano"
 DEFAULT_ACK_MODEL = ""
 DEFAULT_ACK_TIMEOUT_SECONDS = 1.5
 DEFAULT_ENABLE_TTS_WARMUP = False
+DEFAULT_ENABLE_STT_WARMUP = False
 DEFAULT_TTS_GAIN_DB = 0.0
 DEFAULT_TTS_INFERENCE_TIMESTEPS = 4
 DEFAULT_TTS_CFG_VALUE = 2.2
@@ -32,6 +33,7 @@ class VoiceSettings:
     tts_gain_db: float = DEFAULT_TTS_GAIN_DB
     tts_inference_timesteps: int = DEFAULT_TTS_INFERENCE_TIMESTEPS
     tts_cfg_value: float = DEFAULT_TTS_CFG_VALUE
+    enable_stt_warmup: bool = DEFAULT_ENABLE_STT_WARMUP
 
     def validate(self) -> VoiceSettings:
         if (not self.stt_model
@@ -60,6 +62,7 @@ def load_voice_settings() -> VoiceSettings:
             ack_model=os.getenv('ACK_MODEL', DEFAULT_ACK_MODEL).strip(),
             ack_timeout_seconds=float(os.getenv('ACK_TIMEOUT_SECONDS', str(DEFAULT_ACK_TIMEOUT_SECONDS))),
             enable_tts_warmup=os.getenv('ENABLE_TTS_WARMUP', default_warmup).strip().lower() == 'true',
+            enable_stt_warmup=os.getenv('ENABLE_STT_WARMUP', 'false').strip().lower() == 'true',
             tts_gain_db=float(os.getenv('TTS_GAIN_DB', str(DEFAULT_TTS_GAIN_DB)) or DEFAULT_TTS_GAIN_DB),
             tts_inference_timesteps=int(
                 os.getenv('TTS_INFERENCE_TIMESTEPS', str(DEFAULT_TTS_INFERENCE_TIMESTEPS))

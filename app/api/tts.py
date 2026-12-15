@@ -32,6 +32,8 @@ async def synthesize(audio=Depends(speech_audio, scope="request")) -> Response:
     headers = {"Cache-Control": "no-store", "Vary": "Accept"}
     if streaming:
         headers["X-Sample-Rate"] = str(rate)
+        headers["X-Accel-Buffering"] = "no"
+        headers["Cache-Control"] = "no-store, no-transform"
         return StreamingResponse(frames, media_type="audio/x-pcm", headers=headers)
     buffer = io.BytesIO()
     with wave.open(buffer, "wb") as wav:

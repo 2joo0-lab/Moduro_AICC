@@ -1,8 +1,10 @@
 """16 kHz 모노 PCM을 Silero VAD로 구간 분리한 뒤 한 발화를 전사한다."""
 import asyncio
+import io
 import logging
+import wave
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
 from starlette.concurrency import run_in_threadpool
 
 router = APIRouter()
@@ -12,6 +14,7 @@ SAMPLE_RATE = 16000
 FRAME_SAMPLES = 512
 WAIT_SECONDS = 12
 SPEECH_SECONDS = 30
+MAX_WAV_BYTES = SAMPLE_RATE * SPEECH_SECONDS * 2 + 4096
 
 
 class VoiceInputError(Exception):
@@ -30,6 +33,43 @@ def _samples(pcm):
     import numpy as np
 
     return np.frombuffer(pcm, dtype='<i2').astype(np.float32) / 32768.0
+
+
+def _transcribe_pcm(pcm: bytes) -> str:
+    from app.services.transcription import transcribe
+
+    return transcribe(_samples(pcm)).strip()
+
+
+@router.post('/transcribe')
+async def transcribe_wav(request: Request) -> dict[str, str]:
+    if request.headers.get('content-type', '').partition(';')[0].strip().lower() != 'audio/wav':
+        raise HTTPException(415, 'WAV 음성을 보내 주세요.')
+    body = bytearray()
+    async for block in request.stream():
+        if len(body) + len(block) > MAX_WAV_BYTES:
+            raise HTTPException(413, f'한 번에 {SPEECH_SECONDS}초 이내로 말씀해 주세요.')
+        body.extend(block)
+    try:
+        with wave.open(io.BytesIO(body), 'rb') as wav:
+            if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) != (1, 2, SAMPLE_RATE):
+                raise wave.Error('invalid format')
+            frames = wav.getnframes()
+            if frames > SAMPLE_RATE * SPEECH_SECONDS:
+                raise HTTPException(413, f'한 번에 {SPEECH_SECONDS}초 이내로 말씀해 주세요.')
+            pcm = wav.readframes(frames)
+            if not frames or len(pcm) != frames * 2:
+                raise wave.Error('invalid audio length')
+    except (EOFError, wave.Error):
+        raise HTTPException(422, '16 kHz 모노 PCM 음성 형식을 확인해 주세요.') from None
+    try:
+        text = await run_in_threadpool(_transcribe_pcm, pcm)
+    except Exception as exc:
+        logger.warning('WAV 음성 인식 오류 type=%s', type(exc).__name__)
+        raise HTTPException(503, '음성 인식 모델을 사용할 수 없습니다.') from None
+    if not text:
+        raise HTTPException(422, '음성을 인식하지 못했습니다. 다시 말씀해 주세요.')
+    return {'text': text}
 
 
 async def _read_utterance(socket, detector):

@@ -497,6 +497,24 @@ def test_v2_intents_and_colloquial_slots() -> None:
 def test_pair_table_forbidden_slots_and_multiturn() -> None:
     svc = IntentService()
 
+    pension_prompt = "이번에 내가 1960년생인데 연금 같은 거 받을 수 있어?"
+    pension_intent = json.dumps({
+        "intent": "ask.eligibility",
+        "sentiment": "neutral",
+        "slots": {},
+        "needs_followup": True,
+        "missing_slots": ["service_name"],
+    })
+    for previous in (0, 1):
+        analysis = svc._finalize_result(
+            pension_prompt, pension_intent, None, extract_slots_rule(pension_prompt), 0.0,
+            clarify_count=previous,
+        )
+        assert analysis.missing_slots == ["service_name"] and analysis.slots.service_name is None
+        decision = decide_route(analysis)
+        assert decision.action == "ask_followup"
+        assert "기초연금이나 국민연금" in (decision.direct_response or "")
+
     # 1) 3.3E 금지 슬롯 4종 출력 차단 (민감번호·정확한 소득액·병명/복약·상세주소/성명)
     for bad_q in (
         "확인을 위해 주민등록번호를 알려 주세요.",
@@ -914,6 +932,15 @@ def test_v23_langgraph_agents_and_json_policies() -> None:
         assert rag_clarify.calls == 0
         assert "어느 지역" in [d for t, d in ev_clarify if t == "done"][-1]["answer"]
 
+        retrieval_started = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        class _ParallelRag(_FakeRag):
+            def search_welfare(self, slots, *, query: str, limit: int = 3):
+                result = super().search_welfare(slots, query=query, limit=limit)
+                loop.call_soon_threadsafe(retrieval_started.set)
+                return result
+
         class _FakeAck:
             def __init__(self) -> None:
                 self.calls = 0
@@ -921,10 +948,11 @@ def test_v23_langgraph_agents_and_json_policies() -> None:
             async def respond(self, _user_text: str, _history=()):
                 from app.services.ack_agent import Ack
                 self.calls += 1
+                await asyncio.wait_for(retrieval_started.wait(), timeout=2)
                 return Ack("wait", "네, 바로 확인해 드릴게요.", "rule", 1.0)
 
         # (c) 정상 복지 질의: P6 ack_node + rag 1회 호출 + P8 2계층 기억(<call_state_summary>, 개인액수 미치환) + P9 1회 재생성
-        rag_ok = _FakeRag()
+        rag_ok = _ParallelRag()
         ack_ok = _FakeAck()
         llm_ok = _FakeLLM(
             "기초연금은 만 65세 이상 소득인정액 기준을 충족하는 분께 지원됩니다. 정확한 확인은 129로 문의해 주세요. 번호는 129입니다."
@@ -968,6 +996,7 @@ def test_v23_langgraph_agents_and_json_policies() -> None:
         assert ack_ok.calls == 1 and cs_ok.last_filler_id == "ack:wait"
         ack_events = [d for t, d in ev_ok if t == "ack"]
         assert len(ack_events) == 1 and ack_events[0]["text"] == "네, 바로 확인해 드릴게요."
+        assert [event for event, _ in ev_ok][0] == "ack"
         assert rag_ok.calls == 1
         done_trace = next(
             call.args[1] for call in output_logger.info.call_args_list if call.args[0] == "turn_trace_done %s"
