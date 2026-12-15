@@ -17,6 +17,7 @@ router = APIRouter(tags=['static chat'])
 
 
 class StaticPrompt(BaseModel):
+    call_mode: bool = False
     message: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
@@ -47,7 +48,7 @@ def chat_history(conversation: Thread, messages: Messages) -> list[dict[str, str
 @router.post('/chat', response_class=StreamingResponse)
 async def chat(body: StaticPrompt, conversation: Thread, token: CurrentToken, messages: Messages):
     _require_open(conversation)
-    events = await messages.stream(conversation.id, token, content=body.message)
+    events = await messages.stream(conversation.id, token, content=body.message, call_mode=body.call_mode)
 
     async def lines():
         async with aclosing(events):
