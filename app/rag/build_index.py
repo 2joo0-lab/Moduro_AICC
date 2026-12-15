@@ -10,6 +10,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from app.core.settings import load_settings
+from app.rag.extensions import ExtensionError, ensure_extensions
 
 if TYPE_CHECKING:
     from app.rag.tools.embeddings import Embeddings
@@ -31,16 +32,16 @@ def refresh(conn: psycopg.Connection, embeddings: Embeddings | None, *, build_bm
 
     conn.execute("""
         CREATE TEMP TABLE welfare_search_stage ON COMMIT PRESERVE ROWS AS
-        SELECT source, serv_id, title, sido, sigungu, body, payload, embedding_model, embedding::vector AS embedding
+        SELECT 0 AS position, source, serv_id, title, sido, sigungu, body, payload, embedding_model, embedding::vector AS embedding
         FROM public.welfare_search_documents WITH NO DATA
     """)
     embedding_model = embeddings.model if embeddings else None
     with conn.cursor().copy("""
-        COPY welfare_search_stage (source, serv_id, title, sido, sigungu, body, payload, embedding_model)
+        COPY welfare_search_stage (position, source, serv_id, title, sido, sigungu, body, payload, embedding_model)
         FROM STDIN
     """) as copy:
-        for source_name, serv_id, title, sido, sigungu, body, payload in source:
-            copy.write_row((source_name, serv_id, title, sido, sigungu, body, Jsonb(payload), embedding_model))
+        for position, (source_name, serv_id, title, sido, sigungu, body, payload) in enumerate(source):
+            copy.write_row((position, source_name, serv_id, title, sido, sigungu, body, Jsonb(payload), embedding_model))
     conn.execute("""
         UPDATE welfare_search_stage AS stage SET embedding = doc.embedding, embedding_model = doc.embedding_model
         FROM public.welfare_search_documents AS doc
@@ -70,6 +71,10 @@ def refresh(conn: psycopg.Connection, embeddings: Embeddings | None, *, build_bm
             if offset % 256 == 0 or offset + len(batch) == len(pending):
                 print(f"Embedded {offset + len(batch):,}/{len(pending):,}", flush=True)
 
+    from app.rag.tools.bm25 import prepare_index, publish_index
+
+    # Finish morphological analysis before ALTER TABLE blocks concurrent readers.
+    prepared = prepare_index(source) if build_bm25 else None
     with conn.transaction():
         conn.execute("""
             ALTER TABLE public.welfare_search_documents
@@ -122,8 +127,7 @@ def refresh(conn: psycopg.Connection, embeddings: Embeddings | None, *, build_bm
                 CREATE INDEX IF NOT EXISTS welfare_search_hnsw
                 ON public.welfare_search_documents USING hnsw (embedding vector_cosine_ops)
             """)
-        if build_bm25:
-            conn.execute(sql_file("welfare_bm25.sql"))
+        publish_index(conn, prepared)
         conn.execute(f"ANALYZE {TABLE}")
 
 
@@ -137,13 +141,18 @@ def main() -> None:
     settings = load_settings()
     if args.vector_only and not settings.embedding_model:
         parser.error("--vector-only requires EMBEDDING_MODEL")
-    embeddings = None
-    if not args.bm25_only and settings.embedding_model:
-        from app.rag.tools.embeddings import Embeddings, resolve_device
-
-        embeddings = Embeddings(settings.embedding_model, resolve_device(args.device))
     dsn = settings.database_url.replace("postgresql+psycopg:", "postgresql:", 1)
     with psycopg.connect(dsn) as conn:
+        try:
+            ensure_extensions(conn)
+        except ExtensionError as exc:
+            parser.exit(1, f"{exc}\n")
+        embeddings = None
+        if not args.bm25_only and settings.embedding_model:
+            from app.rag.tools.embeddings import Embeddings, resolve_device
+
+            embeddings = Embeddings(settings.embedding_model, resolve_device(args.device))
+
         refresh(conn, embeddings, build_bm25=not args.vector_only)
     print("Welfare search index build complete.", flush=True)
 
