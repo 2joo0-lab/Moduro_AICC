@@ -141,7 +141,7 @@ async function readAnswer(message, bubble, notifyCall) {
         const response = await fetch("/chat", {
             method: "POST",
             headers: {"Content-Type": "application/json", "X-Thread-ID": conversation},
-            body: JSON.stringify({message}),
+            body: JSON.stringify({message, call_mode: Boolean(notifyCall)}),
         });
         if (!response.ok || !response.body) {
             const error = await response.json().catch(() => ({}));
