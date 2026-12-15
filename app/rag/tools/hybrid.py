@@ -32,13 +32,11 @@ VECTOR_SEARCH = text(f"""
     LIMIT :candidates
 """)
 BM25_SEARCH = text(f"""
-    SELECT id, payload, body, pdb.score(id) AS score
-    FROM {TABLE}
-    WHERE (title ||| :terms OR body ||| :terms) AND {SCOPE}
-    ORDER BY pdb.score(id) DESC, id
-    LIMIT :candidates
+    SELECT id, payload, body FROM {TABLE}
+    WHERE id = ANY(CAST(:ids AS bigint[])) AND {SCOPE}
 """)
-BM25_AVAILABLE = text("SELECT to_regclass('public.welfare_search_bm25') IS NOT NULL")
+BM25_STATE = "public.welfare_bm25_state"
+BM25_GENERATION = text(f"SELECT generation FROM {BM25_STATE}")
 CORPUS_DIMENSIONS = text(f"""
     SELECT vector_dims(embedding) FROM {TABLE}
     WHERE embedding_model = :model AND embedding IS NOT NULL LIMIT 1
@@ -93,7 +91,14 @@ class HybridWelfareSearch:
                 record("search_fallback", "completed", reason="corpus_unavailable")
                 return None
 
-            bm25_available = self.use_bm25 and conn.scalar(BM25_AVAILABLE)
+            bm25 = None
+            if self.use_bm25 and conn.scalar(TABLE_AVAILABLE, {"table": BM25_STATE}):
+                from app.rag.tools.bm25 import load_index
+
+                generation = conn.scalar(BM25_GENERATION)
+                if generation:
+                    bm25 = load_index(generation)
+            bm25_available = bm25 is not None
             dimensions = conn.scalar(CORPUS_DIMENSIONS, {"model": model}) if model else None
             result.update(bm25_available=bool(bm25_available), vector_dimensions=dimensions)
             if not bm25_available and not dimensions:
@@ -132,9 +137,13 @@ class HybridWelfareSearch:
         canonical_ids: set[int] = set()
         for query_index, search_query in enumerate(variants):
             vector_query = f"{program} {search_query}".strip() if program not in search_query else search_query
-            tokens = re.findall(r"[0-9A-Za-z가-힣]{2,}", " ".join([program, search_query, *slots.query_keywords]))
-            terms = list(dict.fromkeys(term for term in tokens if term not in SEARCH_STOPWORDS))[:12]
-            query_params = {**params, "terms": " ".join(terms)}
+            terms = []
+            if bm25:
+                from app.rag.tools.tokenizer import tokenize
+
+                tokens = tokenize(" ".join([program, search_query, *slots.query_keywords]))
+                terms = list(dict.fromkeys(term for term in tokens if term not in SEARCH_STOPWORDS))[:12]
+            query_params = params.copy()
             record(
                 "prepare_hybrid_query", "completed", query_index=query_index,
                 token_count=len(terms), has_vector_query=bool(vector_query),
@@ -162,11 +171,18 @@ class HybridWelfareSearch:
                     continue
                 try:
                     with search_stage(f"{channel}_search", query_index=query_index, limit=candidate_limit) as result:
+                        if channel == "bm25":
+                            bm25_scores = bm25.search(
+                                terms, regional=regional, sido=province, sigungu=district, limit=candidate_limit,
+                            )
+                            query_params["ids"] = list(bm25_scores)
                         with self.db.read() as conn:
                             if channel == "vector":
                                 conn.execute(text("SET LOCAL hnsw.iterative_scan = 'strict_order'"))
                                 conn.execute(text("SET LOCAL enable_sort = off"))
                             rows = conn.execute(statement, query_params).all()
+                        if channel == "bm25":
+                            rows.sort(key=lambda row: (-bm25_scores[row.id], row.id))
 
                         candidates = []
                         ranks = best_ranks[channel]
@@ -177,7 +193,7 @@ class HybridWelfareSearch:
                                 similarity = 1 - row.distance
                                 candidate.update(similarity=similarity, accepted=similarity >= MIN_COSINE_SIMILARITY)
                             else:
-                                candidate["score"] = row.score
+                                candidate["score"] = bm25_scores[row.id]
                             candidates.append(candidate)
                             if candidate.get("accepted", True):
                                 rank += 1
