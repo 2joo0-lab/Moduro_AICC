@@ -27,6 +27,7 @@ _SINO_LARGE = ["", "만", "억", "조"]
 _HOTLINE_RE = re.compile(r"(?<![0-9])(129|109|112|119|132|1350|1366|1397|120)(?![0-9])")
 _HYPHEN_PHONE_RE = re.compile(r"(?<![0-9])(\d{2,4})-(\d{3,4})(?:-(\d{4}))?(?![0-9])")
 _NUMBER_RE = re.compile(r"(?<![0-9])(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?")
+_UNIT = r"(?:만\s*원|억\s*원|천\s*원|원|년|개월|세|명|퍼센트)"
 
 
 def _digits_to_korean(digits: str) -> str:
@@ -81,7 +82,15 @@ def normalize_korean_tts(text: str) -> str:
 
     text = _HYPHEN_PHONE_RE.sub(_phone_sub, text)
     # 2) 129, 109, 112, 119, 132, 1397 등 공식 상담·긴급번호 -> 자릿수별 한글 발음
-    text = _HOTLINE_RE.sub(lambda m: _digits_to_korean(m.group(1)), text)
+    text = re.sub(r"(?<=\d)[ \t]+(?=" + _UNIT + ")", "", text)
+
+    def _hotline_sub(m: re.Match) -> str:
+        # 120만원, 129,000원 등은 상담 전화번호가 아니다.
+        if re.match(_UNIT + r"|[,.]\d", text[m.end():]) or re.search(r"\d[,.]$", text[:m.start()]):
+            return m.group()
+        return " ".join(_digits_to_korean(m.group()))
+
+    text = _HOTLINE_RE.sub(_hotline_sub, text)
     # 3) 나머지 일반 숫자 (예: 만 65세 -> 만 육십오세, 70 퍼센트 -> 칠십 퍼센트, 30만원 -> 삼십만원)
     def _num_sub(m: re.Match) -> str:
         int_str = m.group(1).replace(",", "")
@@ -158,6 +167,61 @@ def _resolve_reference_files() -> tuple[Path, Path]:
     return wav_path, txt_path
 
 
+def enable_decoder_graph(model):
+    """Replay only the fixed-shape diffusion solve in this single-request worker."""
+    import torch
+
+    decoder = getattr(model, "feat_decoder", None)
+    solve = getattr(decoder, "solve_euler", None)
+    if not solve or not torch.cuda.is_available() or os.getenv("TTS_CUDA_GRAPH", "1") == "0":
+        return
+    graph = None
+    static = {}
+    output = None
+    signature = None
+
+    def replay(*args, **kwargs):
+        nonlocal graph, output, signature
+        # Noise is generated outside solve_euler and copied afresh for every patch.
+        span = kwargs.get("t_span")
+        if args or span is None or not span.is_cuda or span.numel() != DEFAULT_INFERENCE_TIMESTEPS + 1:
+            return solve(*args, **kwargs)
+        key = tuple((k, v.shape, v.dtype, v.device) if torch.is_tensor(v) else (k, v)
+                    for k, v in kwargs.items())
+        if signature is not None and signature != key:
+            return solve(**kwargs)
+        try:
+            if graph is None:
+                signature = key
+                static.update({k: v.clone() if torch.is_tensor(v) else v for k, v in kwargs.items()})
+                stream = torch.cuda.Stream(device=span.device)
+                current = torch.cuda.current_stream(span.device)
+                stream.wait_stream(current)
+                with torch.cuda.stream(stream):
+                    for _ in range(3):
+                        reference = solve(**static)
+                current.wait_stream(stream)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    output = solve(**static)
+                graph.replay()
+                if not torch.equal(reference, output):
+                    raise RuntimeError("CUDA graph output mismatch")
+                print("VoxCPM2 decoder CUDA graph ready", file=sys.stderr, flush=True)
+            else:
+                for k, v in kwargs.items():
+                    if torch.is_tensor(v):
+                        static[k].copy_(v)
+                graph.replay()
+            return output.clone()
+        except RuntimeError as exc:
+            decoder.solve_euler = solve
+            print(f"Decoder graph unavailable: {exc}", file=sys.stderr, flush=True)
+            return solve(**kwargs)
+
+    decoder.solve_euler = replay
+
+
 @cache
 def load_voice():
     import torch
@@ -187,7 +251,23 @@ def load_voice():
     print(f"VoxCPM2 output auto-gain: {gain:.2f}x ({20.0 * math.log10(gain):+.1f} dB)", file=sys.stderr, flush=True)
     with torch.inference_mode():
         reference = model.build_prompt_cache(prompt_text=prompt, prompt_wav_path=wav, reference_wav_path=wav)
+    enable_decoder_graph(model)
     return model, reference, gain
+
+
+def _condition_parts(sentence: str):
+    """Keep a long condition from swallowing the following benefit amount."""
+    if len(re.sub(r"\s", "", sentence)) >= 38:
+        for match in re.finditer(r"(?:으면|이라면|이면|하는 경우|할 경우)[,，]?\s+", sentence):
+            condition = sentence[:match.end()].rstrip(" ,，")
+            result = sentence[match.end():]
+            if (len(condition) >= 16 and len(result) >= 12
+                    and re.search(r"(?:원|년|세|퍼센트)", condition)
+                    and re.search(r"(?:원|퍼센트|개월|지원|지급)", result)):
+                yield condition + "."
+                yield result
+                return
+    yield sentence
 
 
 def speech_chunks(text):
@@ -216,7 +296,7 @@ def speech_chunks(text):
                 yield piece
             part = part[end:].lstrip()
         if part:
-            yield part
+            yield from _condition_parts(part)
 
 
 def stream_pcm(model, prompt, chunks, gain: float = 1.0, streaming: bool = True):
@@ -252,8 +332,9 @@ def stream_pcm(model, prompt, chunks, gain: float = 1.0, streaming: bool = True)
                         silent_patches = 0
                     elif voiced_patches >= 3:
                         silent_patches += 1
-                        # 문장 발화 완료 후 0.48초(3패치) 이상 연속 무음이면 EOS 이후 꼬리 환각 진입 전 즉시 중단
-                        if silent_patches >= 3:
+                        # 긴 문장 중간의 짧은 쉼을 발화 종료로 오인하지 않는다.
+                        min_voiced = int(len(chunk.replace(" ", "")) * 0.60)
+                        if silent_patches >= (3 if voiced_patches >= min_voiced else 6):
                             break
                     yield np.clip(np.rint(leveled * 32768), -32768, 32767).astype("<i2").tobytes()
             finally:

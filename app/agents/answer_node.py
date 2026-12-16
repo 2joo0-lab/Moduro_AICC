@@ -21,6 +21,7 @@ from app.agents.state import CounselState, TurnContext
 from app.guardrails import GuardrailError, check_stream_chunk, make_default_middlewares
 from app.policies.prompts import WELFARE_SYSTEM_PROMPT
 from app.rag.debug import record_payload
+from app.schemas.intent import BIRTH_YEAR_RE, birth_year_age
 
 if TYPE_CHECKING:
     from langchain_ollama import ChatOllama
@@ -68,8 +69,20 @@ def build_system_prompt(
         and decision.analysis.standalone_query != decision.analysis.cleaned_text
     ):
         context_sections.append(f"[상담 맥락 기준 질의: {decision.analysis.standalone_query}]")
+    if "수술" in decision.analysis.cleaned_text:
+        context_sections.append(
+            "[수술 지원 문의] 관련 사업을 찾은 것만으로 수술 종류, 나이, 지원 자격을 단정하지 마세요. "
+            "이미 수술받았다고 했다면 사후 신청 가능 여부와 사전 신청 요건을 근거에서 먼저 확인하고, "
+            "근거에 없는 소급 지원 여부는 확인이 필요하다고 안내하세요."
+        )
     if decision.empathy_opening_hint:
         context_sections.append(f"[응대 톤 지시]\n{decision.empathy_opening_hint}")
+    if age := birth_year_age(decision.analysis.cleaned_text):
+        context_sections.append(
+            f"[서버에서 계산한 만 나이]\n{age.explanation}\n"
+            "생일 정보가 없으므로 고객의 만 나이를 하나로 단정하거나 다시 계산하지 마세요. "
+            "고객의 나이를 설명할 때는 위 문장을 그대로 사용하고, 제도 기준 나이와 구분하세요."
+        )
 
     if not context_sections:
         return WELFARE_SYSTEM_PROMPT
@@ -88,6 +101,12 @@ def make_answer_node(
         assert decision is not None
 
         effective_prompt = build_system_prompt(state, ctx, rag_service)
+        if ctx.call_mode:
+            effective_prompt += (
+                "\n\n[전화 상담] 화면 없이 듣는 분께 말하듯 쉬운 존댓말을 쓰세요. "
+                "첫 문장은 30자 이내로 핵심부터 말하고 마침표로 끝내세요. 다음 문장에서는 금액이나 자격의 중요한 조건은 생략하지 마세요. "
+                "표, 마크다운, 긴 주소나 링크를 읽지 말고 한 번에 한 가지씩 물어보세요."
+            )
         parts: list[str] = []
         hold_output = False
 
@@ -102,8 +121,15 @@ def make_answer_node(
                 middleware=middleware,
             )
             recent_history = list(ctx.history[-HISTORY_MESSAGES:])
+            question = decision.analysis.cleaned_text
+            if age := birth_year_age(question):
+                age_summary = (
+                    f"만 {age.before_birthday}세 또는 {age.after_birthday}세"
+                    if age.before_birthday != age.after_birthday else "만 0세"
+                )
+                question = BIRTH_YEAR_RE.sub(f"{age_summary}(서버 계산 기준 {age.reference_year}년)", question)
             stream = agent.astream(
-                {"messages": [*recent_history, ("user", decision.analysis.cleaned_text)]},
+                {"messages": [*recent_history, ("user", question)]},
                 stream_mode="messages",
                 version="v2",
             )

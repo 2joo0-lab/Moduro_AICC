@@ -1,4 +1,5 @@
 import { createSpeech } from "./tts.js";
+import { prepareOutput } from "./pcm-output.js";
 
 export async function chooseMode(prepareAudio) {
     const result = await window.Swal.fire({
@@ -48,6 +49,7 @@ export function createCall(voice, interruptTurn) {
         if (!canSpeak || !sound) return;
         try {
             context ??= new AudioContext();
+            prepareOutput(context);
             if (context.state !== "running") context.resume().catch(() => {});
         } catch {
             sound = false;
@@ -153,19 +155,30 @@ export function createCall(voice, interruptTurn) {
         phase = "transcribing";
         showCaption("");
         update();
+        let streaming = false;
         return (stage, text, raw = text) => {
             if (!dialog.open || id !== turnId) return;
+            if (stage === "canStream") return sound && Boolean(context);
+            if (stage === "stream") {
+                streaming = true;
+                if (sound && context) {
+                    player ??= startReading();
+                    if (player === reading) player.streamFrame(text, raw);
+                }
+                return;
+            }
             if (stage === "pre_response" || stage === "answering" || stage === "done") {
                 const atBottom = caption.scrollHeight - caption.scrollTop - caption.clientHeight < 12;
                 caption.textContent = text;
                 if (atBottom) caption.scrollTop = caption.scrollHeight;
-                if (sound && context) {
+                if (sound && context && !streaming) {
                     player ??= startReading();
                     if (player === reading) player.push(raw, stage === "done", stage === "pre_response");
                 }
                 if (phase !== "reading") {
                     phase = stage === "done" ? (reading ? "synthesizing" : "") : "answering";
                 }
+                if (streaming && stage === "done" && player && player === reading) player.streamFrame("end");
             } else {
                 if (stage === "error") stopReading();
                 phase = stage === "error" ? "" : stage;

@@ -12,8 +12,9 @@ from langgraph.runtime import Runtime
 
 from app.agents.state import CounselState, TurnContext
 from app.rag.debug import record_payload
+from app.rag.discovery import choice_name
 from app.rag.queries import resolve_program
-from app.schemas.intent import INFO_INTENTS, WelfareSlots
+from app.schemas.intent import INFO_INTENTS, IntentAnalysisResult, WelfareSlots
 from app.services.intent_service import IntentService, build_standalone_query
 
 
@@ -26,6 +27,32 @@ def make_intent_node(intent_service: IntentService):
         slots_before_resolution = effective_prev
         slot_states = call_state.slot_states if call_state is not None else None
         clarify_count = call_state.clarify_count if call_state is not None else 0
+        choices = call_state.service_choices if call_state else None
+        if choices and call_state.last_missing_slots == ["service_name"]:
+            if ctx.call_mode:
+                reply = "".join(cleaned_text.split()).rstrip(".!?")
+                if reply in {"다시요", "다시말해주세요", "다시말씀해주세요", "뭐라고요", "잘못들었어요"} or (
+                    len(choices.names) > 1 and reply in {"예", "네", "맞아요"}
+                ):
+                    analysis = IntentAnalysisResult(
+                        cleaned_text=cleaned_text, intent="ctrl.repeat", sentiment="neutral",
+                        slots=call_state.slots, analysis_source="rule_fast",
+                    )
+                    return {"analysis": analysis, "context_resolution": "repeat_choices"}
+            name = choice_name(cleaned_text, choices, call_mode=ctx.call_mode)
+            if name:
+                slots = call_state.slots.model_copy(update={"service_name": name})
+                missing, question = intent_service._evaluate_pair_requirements(
+                    choices.intent, slots, cleaned_text, slot_states, clarify_count,
+                )
+                analysis = IntentAnalysisResult(
+                    cleaned_text=cleaned_text, intent=choices.intent, slots=slots,
+                    sentiment="neutral", analysis_source="rule_fast",
+                    needs_followup=bool(missing), missing_slots=missing, followup_question=question,
+                    pair_id=f"{choices.intent}:{name}",
+                    standalone_query=build_standalone_query(cleaned_text, choices.intent, slots),
+                )
+                return {"analysis": analysis, "context_resolution": "candidate_selection"}
         program, resolution = resolve_program(cleaned_text, effective_prev, ctx.history)
         if program and resolution == "history":
             effective_prev = (effective_prev or WelfareSlots()).model_copy(update={"service_name": program})

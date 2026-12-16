@@ -114,22 +114,39 @@ PY
 
 ## 복지 검색 인덱스 구축
 
-복지 원본 테이블이 있는 PostgreSQL에 `vector`(pgvector)와 `pg_search`(ParadeDB)
-확장을 설치합니다. `shared_preload_libraries`에 `pg_search`를 추가한 뒤
-PostgreSQL을 재시작합니다.
+Windows PowerShell에서 프로젝트 기본 가상환경(`.venv`)에 의존성을 설치합니다.
 
-`.env`의 `EMBEDDING_MODEL`에 Hugging Face 모델 ID 또는 로컬 모델 경로를 지정합니다.
-아래 명령은 `DATABASE_URL`에 지정된 DB에서 중앙·지자체 복지 데이터를 검색 문서로
-만들고, 한국어 2글자 ngram BM25와 코사인 거리 HNSW 인덱스를 구축합니다.
+```powershell
+uv sync --locked
+```
+
+BM25는 Kiwi(kiwipiepy)로 문서와 질문의 형태소를 추출하고 bm25s로 검색합니다.
+두 패키지는 기본 의존성입니다. PostgreSQL은 공용 검색 테이블의 `vector` 열 때문에
+BM25 전용 모드에서도 pgvector가 필요합니다. 재색인 시 누락된 확장은
+`CREATE EXTENSION`으로 활성화합니다. 서버에 pgvector 파일과 설치 권한이 필요합니다.
+
+```sh
+uv run python scripts/install_search_extensions.py
+uv run python scripts/reindex_welfare.py --bm25-only
+```
+
+첫 명령은 선택 사항입니다. 두 번째 명령은 임베딩 없이 문서와 BM25 색인을 갱신합니다.
+앱은 첫 검색 때 프로젝트의 `.bm25/<세대 UUID>/`를 읽고, DB의
+`public.welfare_bm25_state`가 변경되면 다음 검색에서 새 색인을 읽습니다.
+별도 서버에는
+현재 세대 폴더도 배포하세요. 이전 세대는 사용 중인 프로세스가 없을 때 정리할 수 있습니다.
+
+임베딩과 BM25를 함께 구축하려면 `.env`의 `EMBEDDING_MODEL`에 Hugging Face 모델 ID
+또는 로컬 모델 경로를 지정합니다. 아래 명령은 `DATABASE_URL`에 지정된 DB에서
+중앙·지자체 복지 문서, BM25 및 코사인 거리 HNSW 인덱스를 구축합니다.
 
 ```sh
 uv run --extra rag python scripts/reindex_welfare.py
 ```
 
-`--bm25-only`를 사용하면 임베딩 모델 의존성 없이 문서와 BM25 인덱스를 갱신할 수
-있습니다. `EMBEDDING_MODEL`을 비워도 동일하게 동작합니다. `--vector-only`는
-임베딩과 HNSW 인덱스를 갱신하며, `--device`로 임베딩 장치를 지정할 수 있습니다.
-복지 원본 데이터 또는 임베딩 모델을 변경한 뒤 같은 명령을 다시 실행합니다.
+`EMBEDDING_MODEL`을 비우면 BM25만 구축합니다. `--vector-only`는 임베딩과
+HNSW만 갱신합니다. 이때 문서나 지역 범위가 바뀌면 기존 BM25 색인은 비활성화됩니다.
+`--bm25-only`로 다시 구축하세요. `--device`로 임베딩 장치를 지정할 수 있습니다.
 
 상담의 복지 검색은 `RAG_SEARCH_MODE=hybrid`가 기본입니다. 검색 문서가 준비되면
 BM25와 코사인 벡터 검색에서 후보를 가져오고, 각 순위에 대해 `1 / (60 + 순위)`를

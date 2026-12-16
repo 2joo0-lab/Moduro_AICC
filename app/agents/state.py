@@ -52,6 +52,7 @@ class TurnContext:
     history: Sequence[tuple[str, str]] = ()
     prev_slots: WelfareSlots | None = None
     call_state: CallState | None = None
+    call_mode: bool = False
     extra: dict[str, Any] = field(default_factory=dict)
 
 

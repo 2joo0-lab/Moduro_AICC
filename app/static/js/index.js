@@ -121,6 +121,68 @@ function renderAnswer(bubble, text) {
     bubble.replaceChildren(content);
 }
 
+function readCallSocket(message, conversation, bubble, notify, active) {
+    return new Promise((resolve, reject) => {
+        const url = new URL("/call/stream", location.href);
+        url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+        const socket = new WebSocket(url);
+        socket.binaryType = "arraybuffer";
+        let sent = false;
+        let answer = "";
+        let header;
+        let done = false;
+        let closed = false;
+        const finish = (value, error) => {
+            if (closed) return;
+            closed = true;
+            clearTimeout(timer);
+            active.closeSocket = null;
+            socket.close();
+            if (error && !done) reject(error);
+            else resolve(done && error ? answer : value);
+        };
+        // Only retry over HTTP before sending the prompt, to avoid duplicate turns.
+        const timer = setTimeout(() => finish(undefined), 3000);
+        active.closeSocket = () => finish(null);
+        socket.onopen = () => {
+            if (closed) return;
+            clearTimeout(timer);
+            socket.send(JSON.stringify({thread_id: conversation, message}));
+            sent = true;
+        };
+        socket.onclose = () => finish(undefined, sent ? new Error("통화 연결이 종료되었습니다.") : null);
+        socket.onmessage = ({data}) => {
+            if (closed) return;
+            try {
+                if (data instanceof ArrayBuffer) {
+                    notify("stream", data, header);
+                    return;
+                }
+                const part = JSON.parse(data);
+                if (part.error) throw new Error(part.error);
+                if (part.rate) header = part;
+                if (part.audio_error) notify("stream", "error");
+                if (part.finished) {
+                    if (!done) throw new Error("답변을 끝까지 받지 못했습니다.");
+                    finish(answer);
+                } else if (part.pre_response) {
+                    notify("stream", "ack");
+                    notify("pre_response", part.message.content);
+                } else if (part.message || part.done) {
+                    done = Boolean(part.done);
+                    answer = done ? part.answer || answer : answer + part.message.content;
+                    renderAnswer(bubble, answer);
+                    log.scrollTop = log.scrollHeight;
+                    notify("stream", "caption");
+                    notify("answering", bubble.textContent);
+                }
+            } catch (error) {
+                finish(null, error);
+            }
+        };
+    });
+}
+
 async function readAnswer(message, bubble, notifyCall) {
     const conversation = threadId;
     let messageId;
@@ -129,6 +191,7 @@ async function readAnswer(message, bubble, notifyCall) {
     const active = {
         cancel() {
             interrupted = true;
+            active.closeSocket?.();
             if (messageId && !cancellation) {
                 cancellation = fetch(`/api/v1/conversations/${conversation}/messages/${messageId}/cancel`, {
                     method: "POST",
@@ -138,10 +201,14 @@ async function readAnswer(message, bubble, notifyCall) {
     };
     activeTurn = active;
     try {
+        if (notifyCall?.("canStream") && window.WebSocket) {
+            const result = await readCallSocket(message, conversation, bubble, notifyCall, active);
+            if (result !== undefined || interrupted) return result ?? null;
+        }
         const response = await fetch("/chat", {
             method: "POST",
             headers: {"Content-Type": "application/json", "X-Thread-ID": conversation},
-            body: JSON.stringify({message}),
+            body: JSON.stringify({message, call_mode: Boolean(notifyCall)}),
         });
         if (!response.ok || !response.body) {
             const error = await response.json().catch(() => ({}));

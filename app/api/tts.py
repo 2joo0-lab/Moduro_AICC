@@ -1,12 +1,30 @@
 """음성 합성(TTS) HTTP API 라우터."""
 from __future__ import annotations
 
+import asyncio
 import io
 import wave
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+
+from app.services.ack_agent import CALL_WAIT_TEXT
+from app.services.tts import cached_greeting
+
+
+def _wait_pcm(directory):
+    path = cached_greeting(directory, CALL_WAIT_TEXT)
+    if path is None:
+        return None
+    try:
+        with wave.open(str(path), "rb") as wav:
+            if wav.getnchannels() != 1 or wav.getsampwidth() != 2 or not wav.getnframes():
+                return None
+            return wav.getframerate(), wav.readframes(wav.getnframes())
+    except (OSError, EOFError, wave.Error):
+        return None
+
 
 router = APIRouter(tags=["voice"])
 
@@ -22,6 +40,16 @@ async def speech_audio(body: SpeechRequest, request: Request):
     streaming = any(
         media.strip() == "audio/x-pcm" for media in request.headers.get("accept", "").lower().split(",")
     )
+    if text == CALL_WAIT_TEXT:
+        cached = await asyncio.to_thread(_wait_pcm, request.app.state.prompt_dir)
+        if cached:
+            rate, pcm = cached
+
+            async def cached_frames():
+                yield pcm
+
+            yield rate, cached_frames(), streaming
+            return
     async with request.app.state.speech_worker.stream(text, request, streaming) as (rate, frames):
         yield rate, frames, streaming
 

@@ -676,12 +676,16 @@ def _commit_turn_state(
     pii_masked: bool,
     pii_notice: Optional[str],
     request_id: Optional[str],
+    candidate_services: tuple[str, ...] = (),
+    inferred_service: bool = False,
 ) -> RouteDecision:
     analysis = decision.analysis
     if analysis.topic_changed:
         state.reset_topic_slots()
     if analysis.intent not in NON_SEARCH_INTENTS:
         state.sync_slot_states(analysis.slots)
+        if inferred_service and analysis.slots.service_name:
+            state.slot_states['service_name'] = 'inferred'
         # M5: 한 발화에 2개 이상 제도가 나오면 첫 번째를 처리하고 나머지를 대기열에 적재
         if len(analysis.detected_services) > 1:
             state.enqueue_pending_topics(analysis.detected_services[1:], analysis.intent)
@@ -723,6 +727,7 @@ def _commit_turn_state(
         slots_after=state.compact_slots(),
         slot_states=dict(state.slot_states),
         missing_slots=list(analysis.missing_slots),
+        candidate_services=list(candidate_services),
         analysis_latency_ms=analysis.latency_ms,
     )
     decision.pii_notice = pii_notice
