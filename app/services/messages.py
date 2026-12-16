@@ -170,6 +170,10 @@ class MessageService:
             history = await run_in_threadpool(self.repo.history, conversation_id, user.sequence_no)
             call_state = self._get_or_init_call_state(conversation_id, history)
             response = await self._answer(user, assistant, history, call_state, emit, call_mode=call_mode)
+            completed = await run_in_threadpool(
+                self.repo.transition, conversation_id, assistant.id, MessageStatus.COMPLETED, response.answer,
+                conversation_topic=response.conversation_topic if update_topic else None,
+            )
         except Exception as exc:
             failed = await run_in_threadpool(
                 self.repo.transition, conversation_id, assistant.id, MessageStatus.FAILED,
@@ -177,10 +181,6 @@ class MessageService:
             if failed is None:
                 return await self._get_required(conversation_id, assistant.id)
             raise llm_error(exc) from exc
-        completed = await run_in_threadpool(
-            self.repo.transition, conversation_id, assistant.id, MessageStatus.COMPLETED, response.answer,
-            conversation_topic=response.conversation_topic if update_topic else None,
-        )
         return completed or await self._get_required(conversation_id, assistant.id)
 
     async def _answer(
