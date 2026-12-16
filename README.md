@@ -57,6 +57,20 @@ ollama list
 ollama pull qwen3.5:9b-q4_K_M
 ```
 
+### 메시지 체크포인트 설정
+
+`.env`의 `LANGGRAPH_AES_KEY`에 UTF-8 기준 16, 24 또는 32바이트인 AES 키를 설정합니다. 기존 키가 있다면 그대로 사용합니다.
+같은 DB를 사용하는 앱 인스턴스는 같은 키를 사용하며, DB 백업을 복원할 때도 이 키가 필요합니다.
+
+```bash
+python -c "import secrets; print(secrets.token_urlsafe(24))"
+uv run python -m scripts.migrate_message_checkpoints
+```
+
+`messages` 테이블을 준비한 뒤 앱을 실행하기 전에 마이그레이션을 적용합니다. 기존 앱이 실행 중이면 먼저 종료합니다.
+마이그레이션은 기존 본문을 암호화된 PostgreSQL 체크포인트로 옮기고, 복호화 결과를 확인한 뒤 `messages.content` 컬럼을 제거합니다.
+메시지 ID, 순서와 생성 상태는 `messages`에 저장됩니다.
+
 ## 4. FastAPI 서버 실행
 
 ```bash
