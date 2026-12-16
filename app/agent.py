@@ -1,6 +1,6 @@
 """LangGraph 멀티 노드 워크플로우(`app/agents/`)를 실행해 SSE 응답을 생성하는 채팅 에이전트 서비스.
 
-- `MessageService`(및 PostgreSQL 체크포인터)가 관리하는 `history`·`call_state` 계약을 그대로 유지한다.
+- `MessageService`가 전달하는 `history`·`call_state` 계약을 그대로 유지한다.
 - 노드별 책임(guard → intent → router → [rag] → answer → output)은 `app/agents/` 아래 파일별로 분리 관리한다.
 """
 
