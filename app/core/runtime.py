@@ -69,7 +69,7 @@ class Runtime:
             ConversationRepository(self.db, ConversationWriteScope.load(ROOT / 'outputs' / 'write_scope.txt')),
             self.settings,
         )
-        self.messages = None if self.db is None else MessageService(MessageRepository(self.db), self.agent)
+        self.messages = None if self.db is None else MessageService(MessageRepository(self.db, self.settings.langgraph_aes_key), self.agent)
 
     def health(self) -> HealthStatus:
         # Health Check는 실제 모델 로드나 유료 API 호출이 아니다.

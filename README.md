@@ -57,6 +57,43 @@ ollama list
 ollama pull qwen3.5:9b-q4_K_M
 ```
 
+### 메시지 체크포인트 설정
+
+`.env`의 `LANGGRAPH_AES_KEY`에 UTF-8 기준 16, 24 또는 32바이트인 AES 키를 설정합니다. 기존 키가 있다면 그대로 사용합니다.
+같은 DB를 사용하는 앱 인스턴스는 같은 키를 사용하며, DB 백업을 복원할 때도 이 키가 필요합니다.
+
+```bash
+uv run python -c "import secrets; print(secrets.token_urlsafe(24))"
+```
+
+#### 체크포인트 테이블 생성
+
+설치된 LangGraph의 `PostgresSaver.setup()`이 `DATABASE_URL`에 지정된 DB에 다음 테이블과 인덱스를 생성합니다.
+
+| 테이블 | 용도 |
+| --- | --- |
+| `checkpoint_migrations` | 적용한 스키마 마이그레이션 버전 |
+| `checkpoints` | 체크포인트 상태와 메타데이터 |
+| `checkpoint_blobs` | 암호화된 메시지 본문 등 채널 데이터 |
+| `checkpoint_writes` | LangGraph의 중간 쓰기 데이터 |
+
+테이블 생성이나 스키마 업데이트만 하려면 다음 명령을 실행합니다. 이 명령은 `messages` 테이블이 없어도 실행할 수 있고, 반복 실행할 수 있습니다.
+
+```bash
+uv run --locked python -m scripts.migrate_message_checkpoints --schema-only
+```
+
+#### 기존 메시지 본문 마이그레이션
+
+`messages.content`가 있는 DB에서는 FastAPI 서버를 종료하고 DB를 백업한 뒤 아래 명령을 실행합니다. 이 명령에도 체크포인트 스키마 설정이 포함됩니다. 실행 계정에는 스키마에 테이블을 만들 권한과 `messages` 테이블을 변경할 권한이 필요합니다.
+
+```bash
+uv run --locked python -m scripts.migrate_message_checkpoints
+```
+
+마이그레이션은 기존 본문을 암호화된 PostgreSQL 체크포인트로 옮기고, 복호화 결과가 원문과 일치하면 같은 트랜잭션에서 `messages.content` 컬럼을 제거합니다. 본문 이관 중 오류가 발생하면 해당 트랜잭션이 롤백되므로 원인을 해결한 뒤 다시 실행할 수 있습니다.
+메시지 ID, 순서와 생성 상태는 `messages`에 저장됩니다. 완료 후 FastAPI 서버를 시작하고 기존 대화의 메시지가 조회되는지 확인합니다.
+
 ## 4. FastAPI 서버 실행
 
 ```bash
