@@ -1,231 +1,300 @@
-# Chatbot
+<div align="center">
 
-FastAPI 서버가 PostgreSQL에 연결하고, Ollama를 통해 로컬 채팅 모델을 사용합니다. 아래 명령은 모두 `pyproject.toml`이 있는 프로젝트 루트에서 실행합니다.
+<img src="app/static/images/logo_symbol.png" alt="Moduro Logo" width="76" />
 
-## 1. 실행 환경 준비
+# 모두로 (Moduro) — On-Premise 공공복지 AI 상담 에이전트
 
-[uv](https://docs.astral.sh/uv/getting-started/installation/), PostgreSQL, Ollama가 필요합니다. 프로젝트의 Python 버전은 `.python-version`에 기록되어 있습니다.
+**단일 16 GB GPU 온프레미스 환경에서 실시간 음성·채팅으로 5,299개 공공복지 제도를 안내하는 AI 상담 플랫폼 (AICC)**
 
-```bash
-uv sync --locked
+[![Python](https://img.shields.io/badge/Python-3.13%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-REST%20%C2%B7%20SSE%20%C2%B7%20WS-009688?style=flat-square&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
+[![LangGraph](https://img.shields.io/badge/LangGraph-7--Node%20StateGraph-4F46E5?style=flat-square)](https://www.langchain.com/langgraph)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-pgvector%20%2B%20Kiwi%20BM25-336791?style=flat-square&logo=postgresql&logoColor=white)](https://www.postgresql.org/)
+[![Ollama](https://img.shields.io/badge/Ollama-Qwen%203.5%209B%20(Q4__K__M)-0F172A?style=flat-square)](https://ollama.com/)
+[![On-Premise](https://img.shields.io/badge/On--Premise-External%20Transfer%200%25-10B981?style=flat-square)](#)
+[![Tests](https://img.shields.io/badge/Automated%20Tests-65%2F65%20Passing-16A34A?style=flat-square)](#-테스트-및-검증-실행)
+
+<br />
+
+<img src="docs/assets/moduro-architecture-live.gif" alt="Moduro Live LangGraph System Architecture" width="100%" />
+
+</div>
+
+---
+
+## 프로젝트 개요
+
+초고령사회 진입과 함께 중앙부처(461건)·지자체(4,838건) 총 **5,299건**의 공공복지 제도가 운영되고 있지만, 디지털 취약계층과 어르신은 복잡한 검색창과 행정 용어 앞에서 필요한 지원을 찾기 어렵습니다. 또한 공공기관 특성상 **망분리 환경과 개인정보 외부 전송 금지** 조건을 반드시 충족해야 합니다.
+
+**모두로(Moduro)**는 외부 클라우드 LLM 없이 **단일 16 GB GPU 온프레미스 서버**에서 **음성 인식(STT) · LangGraph 7-Node 에이전트 · 하이브리드 복지 검색(RAG) · 실시간 음성 합성(TTS)**을 통합 구동하는 공공복지 AI 상담 에이전트입니다.
+
+- **과정**: NVIDIA AI Core Engineer Final Project (서울경제진흥원 SeSAC · 대한상공회의소 · NVIDIA)
+- **팀명**: 러다이트 (Luddite) — 이우림(PL), 김두리(PM), **이주영**, 박성호
+- **원본 팀 저장소**: `ai-sesac-nvidia/welfare-chatbot-backend` (`dev` 브랜치 기반 개인 포트폴리오 정리본)
+
+---
+
+## 핵심 아키텍처 및 기술 특징
+
+### 1. 에이전트 입·출력 제어 파이프라인 (7-Node `StateGraph`)
+
+<div align="center">
+  <img src="docs/assets/moduro-io-pipeline.png" alt="Moduro Agent I/O Control Pipeline" width="96%" />
+</div>
+
+<br />
+
+1. **입력 전처리 & PII 비식별 (`app/guardrails/input_guard.py`, 평균 `0.07 ms`)**
+   - 제어문자 차단, 제로폭 숨은 문자 제거, `NFKC` 유니코드 정규화, 명시적 인코딩(`Base64`/`URL`/`HTML`/`\uXXXX`) 1겹 복원, 스크립트·간접 인젝션 정제
+   - 형태 기반 + 문맥 기반 **13종 PII 마스킹** (신용카드 **Luhn 체크섬 검증**, 관할 시·군·구 및 복지 기준 금액 보존)
+   - 입력 · 모델 미들웨어(`model_guard.py`) · 선응답(`ack_agent.py`) · 최종 출력(`output_guard.py`, 기관 유선전화 보존 `preserve_landline=True`) **4중 방어**
+2. **질의 분석 및 결정론적 분기 (`app/services/intent_service.py`, `app/agents/router_node.py`)**
+   - 짧은 제어 발화(`ctrl.agent`, `ctrl.repeat`, `ctrl.end`) 및 후보 선택은 LLM 없이 `0 ms` 패스트패스 처리
+   - `Qwen 3.5 9B` **단 1회 호출 + Pydantic JSON Schema 강제(`UnifiedLLMOutput`)**로 `2층 인텐트(13종) · 감정(4종) · 문맥 위기(crisis_flag) · 프로필/용건 슬롯` 동시 추출
+   - 로컬 9B 한계 보완: 규칙 슬롯 선추출 병합, 17개 시·도 행정구역·동명이지역 검증, 금지 슬롯 4종 차단, 자립형 질의 재작성(`build_standalone_query`), **4단 우선순위 결정론적 라우팅**
+3. **선응답 ∥ 복지 검색 병렬 팬아웃 (`ack_node.py` ∥ `rag_node.py`)**
+   - 비분노 RAG 턴에서 체감 대기 시간을 줄이기 위해 선응답(`≤ 1.5s`)과 5,299건 하이브리드 검색을 **병렬 실행**
+   - `Kiwi 형태소 BM25 + pgvector 코사인 유사도 + RRF` 하이브리드 검색 및 관할 지역 필터로 근거 최대 3건 선별 (`Recall@1: 68.75% → 93.75%`)
+4. **입·출력 Guardrail & 음성(TTS) 전용 구어체 프롬프트 (`output_guard.py`, `app/policies/prompts.py`)**
+   - **입력 3-Tier 차단·이관**: 명확 위기(자살 `109·119` / 학대 `1577-1389·112` / 생존위기 `129`) `0 ms` 즉시 잠금, 월권 요청 차단, 폭언·STT 3회 실패 즉시 이관
+   - **출력 8단계 검수 (`0.21 ms`)**: `<think>`·내부 유출·한자(漢字)·금지 단정어·금지 슬롯 요구·마크다운 제거, **수급 확정 단정어 검출 시 1회 교정 재생성 → 재위반 시 안전 표준 문구 폴백**
+   - 어르신이 듣기 편한 **220자 · 2~3문장 구어체**, DB 근거 외 금액·연령 추측 금지, `AES` 암호화 PostgreSQL 체크포인트 영속화
+5. **단일 16 GB GPU 실시간 음성 파이프라인 (`app/api/voice.py`, `tts_worker/worker.py`)**
+   - 클라이언트 `Silero VAD v6` + `Cohere Transcribe 2.0 Nano` 로컬 STT
+   - `VoxCPM2 LoRA` 콜센터 음색 TTS를 **Python 3.12 별도 가상환경 워커**로 격리하고 CUDA Graph + 추론 직렬화 Lock 적용
+
+---
+
+## 실측 성능 및 검증 지표
+
+> **측정 환경**: 최신 `dev` 기준 · RTX 5080 Laptop 16 GB · PostgreSQL (`welfare_search_documents` 5,299건) · Ollama `qwen3.5:9b-q4_K_M` (`num_ctx=4096`, `think=False`)
+
+<div align="center">
+  <img src="docs/assets/moduro-kpi-dashboard.png" alt="Moduro Verified KPI Dashboard" width="96%" />
+</div>
+
+<br />
+
+| 영역 | 지표 | 실측 결과 | 검증 근거 |
+|---|---|---|---|
+| **응답 속도** | 입력 가드 · PII 마스킹 | **0.07 ms** (`0.065 ms`) | 1,000회 반복 실측 |
+| **응답 속도** | 출력 가드레일 8단계 검수 | **0.21 ms** (`0.208 ms`) | 1,000회 반복 실측 |
+| **검색 속도** | 5,299건 Kiwi 하이브리드 검색 | **P50 8.27 ms** (P95 22.58 ms) | 라이브 DB 10질의 실측 |
+| **응답 속도** | Warm 1턴 합계 (`질의 분석 + 응답 생성`) | **3.16 s** (선응답 `≤ 1.5 s`) | Q4_K_M vs Q8_0 비교 실측 |
+| **검색 정확도** | 하이브리드 검색 `Recall@1` | **68.75% → 93.75%** | Kiwi BM25 + pgvector + RRF |
+| **라우팅 정확도** | 복합·부정 발화 RAG 라우팅 | **42.9% → 100% (14/14, +57.1%p)** | [docs/rag-routing-evaluation.md](docs/rag-routing-evaluation.md) |
+| **안전 · 보안** | 33시나리오 79턴 PII 원문 유출 | **0건 (100% 비식별)** | `evals/run_eval.py --offline` |
+| **안전 · 보안** | 라이브 안전 시나리오 금지어 무위반 | **19 / 19 (100%)** | `evals/run_eval.py --live --fast` |
+| **품질 검증** | 백엔드 · 가드레일 · 음성 PCM 자동 테스트 | **65 / 65 통과 (100%)** | `unittest` 46 + 가드레일 10 + Node PCM 9 |
+| **온프레미스 자원** | 단일 GPU 실측 VRAM | **12.3 GB / 16 GB** (여유 3.3 GB) | `nvidia-smi` 실측 (`12,605 MiB`) |
+
+---
+
+## 팀원 및 담당 역할 (Team Luddite)
+
+| 팀원 | 역할 | 주요 구현 영역 |
+|---|---|---|
+| **이우림** | PL · 데이터 · 검색 | 중앙·지자체 5,299건 DB 구축 및 정제, Kiwi BM25 + pgvector + RRF 하이브리드 검색 최적화, LangGraph AES Checkpointer |
+| **김두리** | PM · 상담 설계 · 평가 | 공공복지 상담 업무 흐름 설계, 멀티턴 Slot Filling 정책, 골든 데이터셋(`v1.3`) 구축 및 검증 평가 |
+| **이주영** | **에이전트 입·출력 파이프라인** | **LangGraph 입·출력 제어 노드 연동, 입력 전처리·13종 PII 비식별, 단일 호출 JSON 질의 분석, 3-Tier 입력·출력 가드레일(1회 교정 재생성), 220자 구어체 프롬프트 설계** |
+| **박성호** | 음성(STT/TTS) · 인프라 | `Qwen 3.5 9B` / `Transcribe 2.0` / `VoxCPM2 LoRA` 선정 및 VRAM 최적화, Rate Limit · GPU 추론 직렬화 Lock |
+
+---
+
+## 기술 스택
+
+| 구분 | 기술 |
+|---|---|
+| **Backend & Orchestration** | Python 3.13+, FastAPI, Uvicorn, LangGraph, LangChain, Pydantic v2, SQLAlchemy 2, `uv` |
+| **Local LLM** | Ollama (`qwen3.5:9b-q4_K_M`, `num_ctx=4096`, `think=False`) |
+| **Database & Search** | PostgreSQL, `pgvector` (HNSW), `kiwipiepy`, `bm25s`, RRF Hybrid Search, `pycryptodome` (AES Checkpointer) |
+| **Voice (Optional)** | `silero-vad` v6, `CohereLabs/cohere-transcribe-2.0-nano` (STT), `openbmb/VoxCPM2` + LoRA (Python 3.12 격리 워커 TTS) |
+| **Frontend / Demo UI** | Jinja2, Vanilla JS, WebSocket(`/voice`), SSE Streaming(`/api/v1/...`), AudioWorklet PCM 재생 |
+
+---
+
+## 프로젝트 구조
+
+```text
+Moduro_AICC/
+├── app/
+│   ├── main.py                      # FastAPI 진입점, 헬스체크, 라우터 등록
+│   ├── agent.py                     # AgentService (LangGraph 실행 및 스트리밍 제어)
+│   ├── agents/                      # LangGraph 7-Node 구현
+│   │   ├── graph.py                 # StateGraph(CounselState) 토폴로지 및 병렬 팬아웃 정의
+│   │   ├── state.py                 # CounselState · TurnContext 정의
+│   │   ├── guard_node.py            # 01 입력 전처리 · PII 마스킹 · 0ms 위기/보안 차단
+│   │   ├── intent_node.py           # 02 질의 분석 · 후보 선택 · 맥락 복원
+│   │   ├── router_node.py           # 03 4단 우선순위 결정론적 분기
+│   │   ├── ack_node.py              # 04 비분노 RAG 병렬 선응답 생성
+│   │   ├── rag_node.py              # 05 5,299건 하이브리드 복지 DB 검색 연동
+│   │   ├── answer_node.py           # 06 DB 근거 기반 220자 구어체 스트리밍 응답 생성
+│   │   └── output_node.py           # 07 출력 검수 · 금지 단정어 1회 교정 재생성
+│   ├── guardrails/                  # 입·출력·모델 미들웨어 가드레일
+│   │   ├── input_guard.py           # 정규화 · 13종 PII 마스킹(Luhn) · 3-Tier 위기/보안 규칙
+│   │   ├── model_guard.py           # ToolMessage 간접 인젝션·PII 정제 및 대화 길이 예산
+│   │   └── output_guard.py          # 8단계 출력 검수 · 한자/유출 차단 · 220자 구어체 정제
+│   ├── policies/                    # 외재화된 정책·사전·프롬프트
+│   │   ├── prompts.py               # 시스템·구어체·선응답 프롬프트
+│   │   ├── intent_policy.json       # 2층 인텐트 · 슬롯 페어 표 · 되묻기 템플릿
+│   │   ├── guardrail_messages.json  # 3-Tier 위기 · 안전 폴백 고정 안내 문구
+│   │   ├── regions.json             # 17개 시·도 행정구역 및 일반구 매핑 사전
+│   │   └── slot_lexicon.json        # 구어체 별칭 · 한글 수사 · 제도명 사전
+│   ├── rag/                         # Kiwi BM25 + pgvector 하이브리드 검색 엔진
+│   ├── api/                         # REST / SSE / WebSocket(`/voice`, `/tts`, `/call`) 라우터
+│   ├── services/                    # IntentService, PipelineRouter, AckAgent, STT/TTS, Chat
+│   ├── schemas/                     # Pydantic 스키마 (`UnifiedLLMOutput`, `CallState`, `WelfareSlots`)
+│   ├── db/ & models/ & repositories/# PostgreSQL 연동 및 AES 암호화 Checkpointer
+│   └── static/ & templates/         # 모두로 웹 · 실시간 음성 통화 UI
+├── tts_worker/                      # Python 3.12 격리 VoxCPM2 LoRA TTS 워커
+├── scripts/                         # DB 체크포인트 마이그레이션 · BM25/벡터 재색인 스크립트
+├── sql/                             # 검색 뷰 · BM25 · pgvector SQL 스키마
+├── tests/                           # 단위·가드레일·음성 PCM 자동 테스트 + 독립 음성 데모
+├── evals/                           # 33시나리오 오프라인/라이브 평가기 및 골든 데이터셋 v1.3
+└── docs/                            # 아키텍처·워크플로우·RAG 라우팅 평가·음성 설치 가이드
 ```
 
-이 명령은 `uv.lock`에 고정된 의존성을 프로젝트의 `.venv`에 설치합니다. 가상환경을 직접 활성화하지 않아도 `uv run`이 이 환경을 사용합니다.
+---
 
-## 2. 환경 변수 설정
+## 빠른 시작 (Quick Start)
 
-프로젝트 루트에 `.env`가 없다면 예시 파일을 복사합니다. 이미 `.env`가 있다면 기존 파일을 편집합니다.
+> 음성(STT/TTS) 모델이 없는 환경에서도 기본 텍스트 API(`/api/v1/*`, `/health`)와 전체 자동 테스트는 그대로 동작합니다.
 
+### 1. 의존성 설치
+[uv](https://docs.astral.sh/uv/getting-started/installation/), PostgreSQL(pgvector 확장), Ollama가 필요합니다. (Python 버전은 `.python-version` 기준 `3.13+`)
+
+```bash
+# 기본 백엔드 + BM25 검색 의존성 설치
+uv sync --locked
+
+# (선택) 벡터 임베딩/리랭커 사용 시
+uv sync --locked --extra rag
+
+# (선택) 로컬 음성 입력(STT · Silero VAD) 사용 시
+uv sync --locked --extra voice
+```
+
+### 2. 환경 변수 설정 (`.env`)
 ```bash
 cp -n .env.example .env
 ```
 
-아래 형식으로 실제 PostgreSQL 접속 정보와 Ollama 모델을 설정합니다. `DB_USER`와 `DB_PASSWORD`는 예시 자리표시자입니다.
-
-```dotenv
-DATABASE_URL=postgresql+psycopg://DB_USER:DB_PASSWORD@127.0.0.1:5432/welfare_chatbot
-LLM_MODEL=qwen3.5:9b-q4_K_M
-OLLAMA_BASE_URL=http://127.0.0.1:11434
-```
-
-| 변수 | 기본값 | 설정 방법 |
-| --- | --- | --- |
-| `DATABASE_URL` | 필수 | `postgresql+psycopg://` 형식으로 사용자, 비밀번호, 호스트, 포트, DB 이름을 지정합니다. DB 이름은 `welfare_chatbot`이어야 합니다. 비밀번호의 `@`, `#` 같은 URL 예약 문자는 퍼센트 인코딩합니다. |
-| `LLM_MODEL` | 필수 | Ollama에 설치된 모델 이름을 태그까지 지정합니다. 예를 들어 `qwen3.5:9b-q4_K_M`을 사용합니다. |
-| `OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Ollama 서버의 기본 주소입니다. 다른 호스트나 포트를 사용하면 서버 주소로 바꿉니다. |
-| `LLM_TIMEOUT_SECONDS` | `30` | Ollama 클라이언트의 요청 시간 제한입니다. 단위는 초이며 1~120 범위를 허용합니다. |
-| `DB_TIMEOUT_MS` | `10000` | PostgreSQL의 SQL 문 실행 시간 제한입니다. 단위는 밀리초이며 1000~60000 범위를 허용합니다. |
-| `MAX_TOOL_CALLS` | `4` | 요청당 도구 호출 한도 설정입니다. 1~12 사이의 정수를 사용합니다. |
-| `MAX_MODEL_CALLS` | `14` | 요청당 모델 호출 한도 설정입니다. 2~40 사이의 정수를 사용합니다. |
-
-이미 셸이나 실행 환경에 설정된 변수는 `.env`보다 우선합니다. 빈 값으로 내보낸 변수에도 같은 우선순위가 적용됩니다. 환경 변수를 바꾼 뒤에는 실행 중인 서버를 재시작합니다. DB 비밀번호는 로컬 `.env`에만 저장합니다.
-
-## 3. PostgreSQL과 Ollama 준비
-
-PostgreSQL을 시작하고 `DATABASE_URL`에 적은 계정으로 `welfare_chatbot` DB에 접속할 수 있는지 확인합니다. 로컬에서 DB가 아직 없다면, DB 생성 권한이 있는 계정으로 `CREATE DATABASE welfare_chatbot;`을 실행합니다.
-
-Ollama 앱을 실행하거나, 서버가 꺼져 있다면 별도 터미널에서 다음 명령을 실행합니다.
-
+`.env`에 PostgreSQL 접속 정보, Ollama 모델, AES 체크포인트 암호화 키를 설정합니다.
 ```bash
-ollama serve
-```
-
-다른 터미널에서 설치된 모델을 확인합니다. 아래 모델이 목록에 없고 이 모델을 사용하려는 경우에만 다운로드합니다.
-
-```bash
-ollama list
-ollama pull qwen3.5:9b-q4_K_M
-```
-
-### 메시지 체크포인트 설정
-
-`.env`의 `LANGGRAPH_AES_KEY`에 UTF-8 기준 16, 24 또는 32바이트인 AES 키를 설정합니다. 기존 키가 있다면 그대로 사용합니다.
-같은 DB를 사용하는 앱 인스턴스는 같은 키를 사용하며, DB 백업을 복원할 때도 이 키가 필요합니다.
-
-```bash
+# 32바이트 AES 키 생성 예시
 uv run python -c "import secrets; print(secrets.token_urlsafe(24))"
 ```
 
-#### 체크포인트 테이블 생성
+```dotenv
+DATABASE_URL=postgresql+psycopg://DB_USER:DB_PASSWORD@127.0.0.1:5432/welfare_chatbot
+LANGGRAPH_AES_KEY=YOUR_GENERATED_AES_KEY
+LLM_MODEL=qwen3.5:9b-q4_K_M
+OLLAMA_BASE_URL=http://127.0.0.1:11434
+OLLAMA_NUM_CTX=4096
+OLLAMA_KEEP_ALIVE=-1
+RAG_SEARCH_MODE=hybrid
+```
 
-설치된 LangGraph의 `PostgresSaver.setup()`이 `DATABASE_URL`에 지정된 DB에 다음 테이블과 인덱스를 생성합니다.
+<details>
+<summary><strong>전체 환경 변수 참고표 펼치기</strong></summary>
 
-| 테이블 | 용도 |
-| --- | --- |
-| `checkpoint_migrations` | 적용한 스키마 마이그레이션 버전 |
-| `checkpoints` | 체크포인트 상태와 메타데이터 |
-| `checkpoint_blobs` | 암호화된 메시지 본문 등 채널 데이터 |
-| `checkpoint_writes` | LangGraph의 중간 쓰기 데이터 |
+| 변수 | 기본값 | 설명 |
+|---|---|---|
+| `DATABASE_URL` | 필수 | `postgresql+psycopg://` 형식 DB 접속 주소 (DB명: `welfare_chatbot`) |
+| `LANGGRAPH_AES_KEY` | 필수 | 체크포인트 메시지 본문 AES 암호화 키 (UTF-8 16/24/32바이트) |
+| `LLM_MODEL` | 필수 | Ollama 모델명 및 태그 (권장: `qwen3.5:9b-q4_K_M`) |
+| `OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | 로컬 Ollama 서버 주소 |
+| `LLM_TIMEOUT_SECONDS` | `30` | Ollama 요청 타임아웃(초, 1~120) |
+| `DB_TIMEOUT_MS` | `10000` | PostgreSQL SQL 타임아웃(ms, 1000~60000) |
+| `MAX_TOOL_CALLS` | `4` | 요청당 도구 호출 한도 (1~12) |
+| `MAX_MODEL_CALLS` | `14` | 요청당 모델 호출 한도 (2~40) |
+| `RAG_SEARCH_MODE` | `hybrid` | `hybrid` / `bm25` / `embedding` / `none` |
+| `EMBEDDING_MODEL` | 빈 값 | 벡터 검색 사용 시 Hugging Face 모델 ID 또는 로컬 경로 |
+| `RERANKER_MODEL` | 빈 값 | Cross-Encoder 리랭커 사용 시 모델 ID |
+| `STT_MODEL` | `CohereLabs/cohere-transcribe-2.0-nano` | 로컬 STT 모델 ID |
+| `ACK_TIMEOUT_SECONDS` | `1.5` | 선응답 제한 시간(초, 초과 시 규칙 문구 폴백) |
 
-테이블 생성이나 스키마 업데이트만 하려면 다음 명령을 실행합니다. 이 명령은 `messages` 테이블이 없어도 실행할 수 있고, 반복 실행할 수 있습니다.
+</details>
+
+### 3. PostgreSQL · Ollama · 체크포인트 · 검색 색인 준비
 
 ```bash
+# 1) Ollama 실행 및 모델 준비
+ollama serve
+ollama pull qwen3.5:9b-q4_K_M
+
+# 2) AES 암호화 LangGraph 체크포인트 테이블 생성
 uv run --locked python -m scripts.migrate_message_checkpoints --schema-only
-```
 
-#### 기존 메시지 본문 마이그레이션
-
-`messages.content`가 있는 DB에서는 FastAPI 서버를 종료하고 DB를 백업한 뒤 아래 명령을 실행합니다. 이 명령에도 체크포인트 스키마 설정이 포함됩니다. 실행 계정에는 스키마에 테이블을 만들 권한과 `messages` 테이블을 변경할 권한이 필요합니다.
-
-```bash
-uv run --locked python -m scripts.migrate_message_checkpoints
-```
-
-마이그레이션은 기존 본문을 암호화된 PostgreSQL 체크포인트로 옮기고, 복호화 결과가 원문과 일치하면 같은 트랜잭션에서 `messages.content` 컬럼을 제거합니다. 본문 이관 중 오류가 발생하면 해당 트랜잭션이 롤백되므로 원인을 해결한 뒤 다시 실행할 수 있습니다.
-메시지 ID, 순서와 생성 상태는 `messages`에 저장됩니다. 완료 후 FastAPI 서버를 시작하고 기존 대화의 메시지가 조회되는지 확인합니다.
-
-## 4. FastAPI 서버 실행
-
-```bash
-uv run chatbot
-```
-
-서버는 `http://127.0.0.1:8000`에서 실행됩니다. [Swagger UI](http://127.0.0.1:8000/docs)에서 API 명세를 열 수 있습니다. 종료하려면 실행 중인 터미널에서 `Ctrl+C`를 누릅니다.
-
-코드가 바뀔 때 서버를 자동으로 재시작하려면, 위 명령 대신 아래 개발용 명령을 실행합니다.
-
-```bash
-uv run uvicorn app.main:app --reload
-```
-
-## 5. DB와 모델 응답 확인
-
-서버를 실행한 상태에서 다른 터미널에서 헬스 체크를 호출합니다.
-
-```bash
-curl -i http://127.0.0.1:8000/health
-```
-
-DB 연결과 LLM 설정이 정상이라면 HTTP 200과 다음 응답을 받습니다.
-
-```json
-{
-  "db": "ready",
-  "database": "welfare_chatbot",
-  "llm": "configured",
-  "llm_live_verified": false
-}
-```
-
-`/health`는 DB에 연결해 현재 DB 이름을 확인하고, LLM 모델 이름과 서버 주소가 설정되어 있는지 확인합니다. Ollama에 실제 요청을 보내지 않으므로 `llm_live_verified`는 항상 `false`입니다.
-
-Ollama 모델의 실제 응답은 프로젝트에서 사용하는 팩토리를 호출해 별도로 확인합니다.
-
-```bash
-uv run python - <<'PY'
-from app.core.models import make_model
-from app.core.settings import load_settings
-
-model = make_model(load_settings())
-print(model.invoke("OK라고만 답해줘.", think=False).content)
-PY
-```
-
-| 증상 | 확인할 항목 |
-| --- | --- |
-| `DB_UNAVAILABLE` | PostgreSQL 실행 여부, `DATABASE_URL`의 드라이버·접속 정보, `welfare_chatbot` DB 이름을 확인합니다. |
-| `LLM_UNAVAILABLE` 및 `not_configured` | `LLM_MODEL`과 `OLLAMA_BASE_URL`이 비어 있는지, 셸에서 빈 값으로 설정했는지 확인합니다. |
-| `CONFIG_INVALID` | 선택 변수의 숫자 형식과 허용 범위를 확인합니다. |
-| 모델 호출 시 연결 오류 | Ollama가 실행 중인지, `OLLAMA_BASE_URL`의 호스트와 포트가 올바른지 확인합니다. |
-| 모델을 찾을 수 없다는 오류 | `LLM_MODEL`이 `ollama list`에 표시되는 모델 이름과 태그에 정확히 일치하는지 확인합니다. |
-
-## 복지 검색 인덱스 구축
-
-Windows PowerShell에서 프로젝트 기본 가상환경(`.venv`)에 의존성을 설치합니다.
-
-```powershell
-uv sync --locked
-```
-
-BM25는 Kiwi(kiwipiepy)로 문서와 질문의 형태소를 추출하고 bm25s로 검색합니다.
-두 패키지는 기본 의존성입니다. PostgreSQL은 공용 검색 테이블의 `vector` 열 때문에
-BM25 전용 모드에서도 pgvector가 필요합니다. 재색인 시 누락된 확장은
-`CREATE EXTENSION`으로 활성화합니다. 서버에 pgvector 파일과 설치 권한이 필요합니다.
-
-```sh
+# 3) 검색 확장 설치 및 BM25 색인 구축 (벡터 포함 시 --extra rag + scripts/reindex_welfare.py)
 uv run python scripts/install_search_extensions.py
 uv run python scripts/reindex_welfare.py --bm25-only
 ```
 
-첫 명령은 선택 사항입니다. 두 번째 명령은 임베딩 없이 문서와 BM25 색인을 갱신합니다.
-앱은 첫 검색 때 프로젝트의 `.bm25/<세대 UUID>/`를 읽고, DB의
-`public.welfare_bm25_state`가 변경되면 다음 검색에서 새 색인을 읽습니다.
-별도 서버에는
-현재 세대 폴더도 배포하세요. 이전 세대는 사용 중인 프로세스가 없을 때 정리할 수 있습니다.
+> 기존 `messages.content` 컬럼이 있는 DB에서 암호화 체크포인트로 이관하려면 `uv run --locked python -m scripts.migrate_message_checkpoints`를 실행합니다.
+> 실시간 음성(STT · VoxCPM2 LoRA TTS 격리 워커) 상세 설치 절차는 [docs/voice_setup_guide.md](docs/voice_setup_guide.md)를 참고하세요.
 
-임베딩과 BM25를 함께 구축하려면 `.env`의 `EMBEDDING_MODEL`에 Hugging Face 모델 ID
-또는 로컬 모델 경로를 지정합니다. 아래 명령은 `DATABASE_URL`에 지정된 DB에서
-중앙·지자체 복지 문서, BM25 및 코사인 거리 HNSW 인덱스를 구축합니다.
+### 4. 서버 실행 및 헬스체크
 
-```sh
-uv run --extra rag python scripts/reindex_welfare.py
+```bash
+# 프로덕션 실행 (http://127.0.0.1:8000 · Swagger: /docs)
+uv run chatbot
+
+# 개발용 자동 리로드 실행
+uv run uvicorn app.main:app --reload
 ```
 
-`EMBEDDING_MODEL`을 비우면 BM25만 구축합니다. `--vector-only`는 임베딩과
-HNSW만 갱신합니다. 이때 문서나 지역 범위가 바뀌면 기존 BM25 색인은 비활성화됩니다.
-`--bm25-only`로 다시 구축하세요. `--device`로 임베딩 장치를 지정할 수 있습니다.
+```bash
+# 서버 헬스체크
+curl -i http://127.0.0.1:8000/health
+```
 
-상담의 복지 검색은 `RAG_SEARCH_MODE=hybrid`가 기본입니다. 검색 문서가 준비되면
-BM25와 코사인 벡터 검색에서 후보를 가져오고, 각 순위에 대해 `1 / (60 + 순위)`를
-합산합니다. `RERANKER_MODEL`을 지정하면 상위 후보를 Cross-Encoder로 재채점합니다.
-`bm25`와 `embedding`은 각각 한 방식만 사용하며, `none`은 기존 키워드 검색을
-사용합니다. 선택한 검색의 인덱스를 사용할 수 없으면 기존 키워드 검색으로
-진행합니다. 벡터 검색과 리랭커에는 서버 실행 환경에도 `rag` 의존성이 필요합니다.
-벡터 검색은 색인 구축에 사용한 것과 같은 `EMBEDDING_MODEL`을 사용합니다.
+<details>
+<summary><strong>Ollama 직접 응답 확인 및 트러블슈팅 펼치기</strong></summary>
 
-검색 전에 현재 발화와 상담 슬롯, 최근 대화에서 생략된 제도를 확인합니다. 대상을
-확정해야 하는 후속 질문에서 참조가 불명확하면 제도명을 되묻습니다. 독립 질의를
-만든 뒤 제도 별칭이나 질문 목적을 이용해 변형을 최대 2개 추가합니다. 매달 받는
-지원처럼 제도명이 없는 질문은 일반 검색어로 확장합니다. 각 채널에서는 문서별
-최고 순위를 RRF에 사용하고, 리랭커에는 독립 질의를 전달합니다.
+```bash
+uv run python -c "from app.core.models import make_model; from app.core.settings import load_settings; print(make_model(load_settings()).invoke('OK라고만 답해줘.', think=False).content)"
+```
 
-답변에는 서비스 ID가 있는 근거를 최대 3개 전달합니다. 기존 키워드 검색 결과는
-40점 이상이어야 하며, 지자체 결과는 상담 슬롯에 시군구가 있을 때만 전달합니다.
-최종 근거가 없으면 확인 불가 안내를 반환합니다.
+| 증상 | 확인 항목 |
+|---|---|
+| `DB_UNAVAILABLE` | PostgreSQL 실행 여부, `DATABASE_URL` 접속 정보, `welfare_chatbot` DB 존재 여부 |
+| `LLM_UNAVAILABLE` / `not_configured` | `LLM_MODEL`, `OLLAMA_BASE_URL` 설정 여부 및 셸 환경변수 덮어쓰기 여부 |
+| `CONFIG_INVALID` | 숫자형 환경 변수의 허용 범위 확인 |
+| 모델 연결/조회 실패 | `ollama serve` 실행 상태 및 `ollama list`의 정확한 태그 일치 여부 |
 
-### RAG 검색 진단
+**RAG 검색 진단 로그**: `.env`에 `RAG_SEARCH_DEBUG=true` 설정 시 콘솔과 `.rag-debug/search-*.json`에 `context_resolution → query_rewrite → query_expansion → retrieval → select_final_evidence` 단계별 트레이스가 기록됩니다. *(로컬 디버깅 전용 `RAG_SEARCH_DEBUG_PAYLOADS=true` 옵션 지원)*
 
-`.env`에 `RAG_SEARCH_DEBUG=true`를 설정하고 서버를 재시작합니다. 복지 검색이
-실행된 요청마다 서버 콘솔에 `[RAG][단계][상태]` 이벤트가 출력되고,
-`.rag-debug/search-<요청 ID 해시>.json`에 같은 이벤트가 저장됩니다. 콘솔 로그와
-JSON의 `request_id`로 요청을 확인할 수 있습니다.
-검색 전 단계는 `context_resolution`, `query_rewrite`, `query_expansion`으로
-표시됩니다. 제도명이 불명확해 되묻는 요청은 이후 단계에 `skipped`를 표시합니다.
-기본 콘솔 로그인 `turn_trace_done`의 `policies`에는 채택한 정책의 ID(`serv_id`),
-이름(`serv_nm`), 원본 상세 URL(`url`)이 한 항목으로 표시됩니다. 원본 링크가
-비어 있으면 `url`은 `null`입니다.
+</details>
 
-하이브리드 검색에서는 맥락 해소 결과와 질의 확장 수, 인덱스 확인, 질의별 임베딩,
-BM25 점수, 코사인 유사도, RRF
-점수, 리랭킹 점수와 최종 복지 서비스 ID를 기록합니다. 기존 키워드 검색을 사용한 경우에는
-스키마 확인, 중앙·지자체 조회, 후보 정규화와 필터링, 최종 근거 선택을 기록합니다.
-최종 `select_final_evidence` 이벤트의 `policies`에는 답변에 전달된 정책명, 지역,
-지원 대상·내용, 신청 방법 등 검색 결과의 공개 정책 정보가 포함됩니다.
-기본 진단은 질문 원문과 검색어 본문 없이 동작합니다. 로컬에서 원문과 모델 프롬프트까지
-확인하려면 `RAG_SEARCH_DEBUG_PAYLOADS=true`도 설정하고 서버를 재시작합니다.
-`raw_input`과 `input_guard`에서 입력 전후를, `context_rebuild`와
-`context_rebuild_result`에서 최근 대화와 맥락 복원 전후의 슬롯을 확인할 수 있습니다.
-`retrieval_input`에는 실제 검색에 넘긴 독립 질의와 변형 질의가 기록되며,
-`intent_prompt`, `answer_prompt`, `regeneration_prompt`에는 해당 호출이
-실행될 때 모델에 전달한 메시지가 기록됩니다. 이 옵션은 마스킹 전 원문과 대화 이력을
-콘솔과 JSON에 기록하므로 로컬 디버깅에만 사용합니다.
+---
+
+## 테스트 및 검증 실행
+
+PostgreSQL·Ollama 서버가 꺼져 있어도 오프라인 자동 검증 65개 테스트와 PII 유출 검사를 즉시 실행할 수 있습니다. *(2번 가드레일 계약 테스트는 `.env` 또는 환경 변수에 `DATABASE_URL`, `LLM_MODEL`, `LANGGRAPH_AES_KEY` 값이 설정되어 있어야 합니다.)*
+
+```bash
+# 1) Python 백엔드 단위·통합 테스트 (46건)
+uv run python -m unittest discover -s tests
+
+# 2) 입·출력 가드레일·PII 마스킹·계약 검증 (10개 그룹)
+uv run python tests/test_front_and_output.py
+
+# 3) 실시간 음성 PCM 스트리밍 재생 테스트 (9건, Node.js 필요)
+node --test tests/call_playback.test.mjs tests/pcm_output.test.mjs
+
+# 4) 33개 상담 시나리오 오프라인 안전·PII 유출 검증 (79턴)
+uv run python evals/run_eval.py --offline
+
+# 5) (Ollama + PostgreSQL 구동 시) 핵심 17개 시나리오 라이브 평가
+uv run python evals/run_eval.py --live --fast
+```
+
+---
+
+## 주요 문서
+
+- [음성 기능(STT · TTS · 선응답) 설치 및 사용 가이드](docs/voice_setup_guide.md)
+- [RAG 라우팅 개선 및 560회 회귀 평가 리포트](docs/rag-routing-evaluation.md)
+- [에이전트 워크플로우 설계서 (v2.6)](docs/agent_workflow_v2.6.md)
+- [골든 데이터셋 평가 가이드 (v1.3)](evals/evaluation_guide_v1.3.md)
