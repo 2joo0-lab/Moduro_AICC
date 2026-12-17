@@ -28,10 +28,6 @@
 
 **모두로(Moduro)**는 외부 클라우드 LLM 없이 **단일 16 GB GPU 온프레미스 서버**에서 **음성 인식(STT) · LangGraph 7-Node 에이전트 · 하이브리드 복지 검색(RAG) · 실시간 음성 합성(TTS)**을 통합 구동하는 공공복지 AI 상담 에이전트입니다.
 
-- **과정**: NVIDIA AI Core Engineer Final Project (서울경제진흥원 SeSAC · 대한상공회의소 · NVIDIA)
-- **팀명**: 러다이트 (Luddite) — 이우림(PL), 김두리(PM), **이주영**, 박성호
-- **원본 팀 저장소**: `ai-sesac-nvidia/welfare-chatbot-backend` (`dev` 브랜치 기반 개인 포트폴리오 정리본)
-
 ---
 
 ## 핵심 아키텍처 및 기술 특징
@@ -87,17 +83,6 @@
 | **안전 · 보안** | 라이브 안전 시나리오 금지어 무위반 | **19 / 19 (100%)** | `evals/run_eval.py --live --fast` |
 | **품질 검증** | 백엔드 · 가드레일 · 음성 PCM 자동 테스트 | **65 / 65 통과 (100%)** | `unittest` 46 + 가드레일 10 + Node PCM 9 |
 | **온프레미스 자원** | 단일 GPU 실측 VRAM | **12.3 GB / 16 GB** (여유 3.3 GB) | `nvidia-smi` 실측 (`12,605 MiB`) |
-
----
-
-## 팀원 및 담당 역할 (Team Luddite)
-
-| 팀원 | 역할 | 주요 구현 영역 |
-|---|---|---|
-| **이우림** | PL · 데이터 · 검색 | 중앙·지자체 5,299건 DB 구축 및 정제, Kiwi BM25 + pgvector + RRF 하이브리드 검색 최적화, LangGraph AES Checkpointer |
-| **김두리** | PM · 상담 설계 · 평가 | 공공복지 상담 업무 흐름 설계, 멀티턴 Slot Filling 정책, 골든 데이터셋(`v1.3`) 구축 및 검증 평가 |
-| **이주영** | **에이전트 입·출력 파이프라인** | **LangGraph 입·출력 제어 노드 연동, 입력 전처리·13종 PII 비식별, 단일 호출 JSON 질의 분석, 3-Tier 입력·출력 가드레일(1회 교정 재생성), 220자 구어체 프롬프트 설계** |
-| **박성호** | 음성(STT/TTS) · 인프라 | `Qwen 3.5 9B` / `Transcribe 2.0` / `VoxCPM2 LoRA` 선정 및 VRAM 최적화, Rate Limit · GPU 추론 직렬화 Lock |
 
 ---
 
