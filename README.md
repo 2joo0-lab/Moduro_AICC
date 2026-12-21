@@ -225,7 +225,28 @@ uv run python scripts/reindex_welfare.py --bm25-only
 ```
 
 > 기존 `messages.content` 컬럼이 있는 DB에서 암호화 체크포인트로 이관하려면 `uv run --locked python -m scripts.migrate_message_checkpoints`를 실행합니다.
-> 실시간 음성(STT · VoxCPM2 LoRA TTS 격리 워커) 상세 설치 절차는 [docs/voice_setup_guide.md](docs/voice_setup_guide.md)를 참고하세요.
+
+<details>
+<summary><strong>음성 기능(STT · VoxCPM2 LoRA TTS) 새 PC 세팅 명령어 펼치기</strong></summary>
+
+이 저장소에는 콜센터 LoRA 가중치(`tts_worker/adapters/callcenter/lora_weights.safetensors`), 참조 음성(`tts_worker/ref/ref.wav`, `ref.txt`), 기본 안내 음원(`app/static/audio/greeting-*.wav`, `wait-*.wav`)이 이미 포함되어 있습니다. 새 PC에서는 아래 3단계만 실행하면 음성 기능까지 동일하게 구동됩니다.
+
+```powershell
+# 1) 메인 환경에 STT(Silero VAD · Cohere Transcribe) 의존성 설치
+uv sync --locked --extra voice
+
+# 2) Python 3.12 격리 TTS 워커 가상환경 생성 및 패키지 설치 (Windows CUDA 12.8 기준)
+uv venv tts_worker/.venv --python 3.12
+uv pip install --python tts_worker/.venv/Scripts/python.exe torch==2.8.0+cu128 torchaudio==2.8.0+cu128 --index-url https://download.pytorch.org/whl/cu128
+uv pip install --python tts_worker/.venv/Scripts/python.exe -r tts_worker/requirements.txt --extra-index-url https://download.pytorch.org/whl/cu128 --index-strategy unsafe-best-match
+
+# 3) VoxCPM2 베이스 모델 로컬 캐시 다운로드 (오프라인 추론용)
+hf download openbmb/VoxCPM2 --revision 7936080b41163874f38610f46f438e2c0757f9fd
+```
+
+자세한 옵션 및 트러블슈팅은 [docs/voice_setup_guide.md](docs/voice_setup_guide.md)를 참고하세요.
+
+</details>
 
 ### 4. 서버 실행 및 헬스체크
 

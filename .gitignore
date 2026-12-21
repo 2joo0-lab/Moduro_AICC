@@ -16,14 +16,10 @@ wheels/
 outputs
 .rag-debug/
 
-# Voice / TTS local environments, models, and generated audio
+# Voice / TTS local environments and extra local caches
+# (callcenter LoRA weights, ref voice, and base greeting/wait audio are tracked in this repo)
 tts_worker/.venv/
-tts_worker/adapters/**/lora_weights.safetensors
-tts_worker/ref/ref.wav
-tts_worker/ref/ref.txt
-ref.wav
-ref.txt
-app/static/audio/greeting-*.wav
-app/static/audio/wait-*.wav
+/ref.wav
+/ref.txt
 tests/voice_demo/audio/greeting-*.wav
 models/
