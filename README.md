@@ -209,17 +209,23 @@ RAG_SEARCH_MODE=hybrid
 
 </details>
 
-### 3. PostgreSQL · Ollama · 체크포인트 · 검색 색인 준비
+### 3. PostgreSQL · Ollama · DB 복원 · 검색 색인 준비
+
+> 이 저장소에는 빈 채팅/세션 테이블 스키마([sql/chat_schema.sql](sql/chat_schema.sql))와 중앙(461건)·지자체(4,838건) 총 **5,299건 공공복지 원본 데이터**([sql/welfare_public_data.sql.gz](sql/welfare_public_data.sql.gz))가 포함되어 있습니다.
 
 ```bash
 # 1) Ollama 실행 및 모델 준비
 ollama serve
 ollama pull qwen3.5:9b-q4_K_M
 
-# 2) AES 암호화 LangGraph 체크포인트 테이블 생성
+# 2) PostgreSQL 빈 DB 생성 후 채팅 스키마 + 5,299건 공공복지 데이터 1회 복원
+#    (PostgreSQL에서 먼저 CREATE DATABASE welfare_chatbot; 실행 필요)
+uv run python scripts/restore_db.py
+
+# 3) AES 암호화 LangGraph 체크포인트 테이블 생성
 uv run --locked python -m scripts.migrate_message_checkpoints --schema-only
 
-# 3) 검색 확장 설치 및 BM25 색인 구축 (벡터 포함 시 --extra rag + scripts/reindex_welfare.py)
+# 4) 검색 확장 설치 및 BM25 색인 구축 (벡터 포함 시 --extra rag + scripts/reindex_welfare.py)
 uv run python scripts/install_search_extensions.py
 uv run python scripts/reindex_welfare.py --bm25-only
 ```
