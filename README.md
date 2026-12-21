@@ -30,6 +30,14 @@
 
 ---
 
+## 서비스 화면
+
+| 채팅 상담 (멀티턴 슬롯 누적 · 맞춤 안내) | 실시간 음성 통화 (STT · 선응답 · TTS 스트리밍) |
+| :---: | :---: |
+| <img src="docs/assets/moduro-demo-chat.png" alt="Moduro Chat UI Demo" width="380" /> | <img src="docs/assets/moduro-demo-voice.png" alt="Moduro Voice Call UI Demo" width="380" /> |
+
+---
+
 ## 핵심 아키텍처 및 기술 특징
 
 ### 1. 에이전트 입·출력 제어 파이프라인 (7-Node `StateGraph`)
